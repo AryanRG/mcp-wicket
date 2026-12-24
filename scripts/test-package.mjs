@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+// Package test (design 8.2, "Package"). Builds, packs the tarball, installs
+// it into an empty temporary project with --ignore-scripts, and runs the
+// installed CLI. The MCP handshake check is added when `serve` exists (A4).
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const STUBS = ['serve', 'init', 'lock', 'test', 'budget', 'audit'];
+const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const failures = [];
+const temps = [];
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...options });
+  if (result.error !== undefined) throw result.error;
+  return result;
+}
+
+function mustRun(label, command, args, options) {
+  const result = run(command, args, options);
+  if (result.status !== 0) {
+    process.stderr.write(result.stdout ?? '');
+    process.stderr.write(result.stderr ?? '');
+    throw new Error(`${label} failed with exit code ${String(result.status)}`);
+  }
+  return result;
+}
+
+function check(label, ok, detail) {
+  if (ok) {
+    process.stdout.write(`  ok    ${label}\n`);
+  } else {
+    process.stdout.write(`  FAIL  ${label}: ${detail}\n`);
+    failures.push(label);
+  }
+}
+
+function tempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+}
+
+try {
+  process.stdout.write('test:package: building\n');
+  mustRun('npm run build', npm, ['run', 'build']);
+  if (!existsSync(pkg.bin['mcp-wicket'])) {
+    throw new Error(`build did not produce ${pkg.bin['mcp-wicket']}`);
+  }
+
+  const packDir = tempDir('wicket-pack-');
+  process.stdout.write('test:package: packing\n');
+  mustRun('npm pack', npm, ['pack', '--ignore-scripts', '--pack-destination', packDir]);
+  const tarballs = readdirSync(packDir).filter((name) => name.endsWith('.tgz'));
+  if (tarballs.length !== 1) throw new Error(`expected one tarball, found ${tarballs.length}`);
+  const tarball = join(packDir, tarballs[0]);
+
+  const projectDir = tempDir('wicket-install-');
+  writeFileSync(
+    join(projectDir, 'package.json'),
+    `${JSON.stringify({ name: 'wicket-package-test', version: '0.0.0', private: true }, null, 2)}\n`,
+  );
+  process.stdout.write('test:package: installing the tarball into an empty project\n');
+  mustRun('npm install', npm, ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball], {
+    cwd: projectDir,
+  });
+
+  const bin = join(projectDir, 'node_modules', '.bin', process.platform === 'win32' ? 'mcp-wicket.cmd' : 'mcp-wicket');
+  if (!existsSync(bin)) throw new Error('the installed package did not link the mcp-wicket bin');
+  const cli = (args) => run(bin, args, { cwd: projectDir, env: { ...process.env, NO_COLOR: '1' } });
+
+  process.stdout.write('test:package: running the installed CLI\n');
+  const version = cli(['--version']);
+  check(
+    '--version prints the package version and exits 0',
+    version.status === 0 && version.stdout.trim() === pkg.version,
+    `exit ${String(version.status)}, stdout ${JSON.stringify(version.stdout.trim())}`,
+  );
+
+  for (const name of STUBS) {
+    const result = cli([name]);
+    check(
+      `${name} exits 70 with the stub message`,
+      result.status === 70 && result.stderr.includes(`mcp-wicket ${name}: not implemented yet`),
+      `exit ${String(result.status)}`,
+    );
+  }
+
+  const serve = cli(['serve']);
+  check('serve writes zero bytes to stdout', serve.stdout.length === 0, `${serve.stdout.length} bytes on stdout`);
+
+  const unknownOption = cli(['lock', '--no-such-option']);
+  check('an unknown option exits 2', unknownOption.status === 2, `exit ${String(unknownOption.status)}`);
+  const unknownCommand = cli(['no-such-command']);
+  check('an unknown command exits 2', unknownCommand.status === 2, `exit ${String(unknownCommand.status)}`);
+
+  process.stdout.write(
+    'test:package: note: the stdio MCP handshake check is deferred until serve is implemented (A4)\n',
+  );
+} catch (error) {
+  failures.push(error instanceof Error ? error.message : String(error));
+  process.stderr.write(`test:package: ${error instanceof Error ? error.message : String(error)}\n`);
+} finally {
+  for (const dir of temps) rmSync(dir, { recursive: true, force: true });
+}
+
+if (failures.length > 0) {
+  process.stderr.write(`test:package: ${failures.length} failure(s)\n`);
+  process.exitCode = 1;
+} else {
+  process.stdout.write('test:package: ok\n');
+}
