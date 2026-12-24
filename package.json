@@ -1,0 +1,67 @@
+{
+  "name": "mcp-wicket",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Unit-tested permissions for MCP tools: a local proxy that checks tool-call arguments against a YAML policy.",
+  "license": "MIT",
+  "author": "Aryan Ganjoo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AryanRG/mcp-wicket.git"
+  },
+  "type": "module",
+  "bin": {
+    "mcp-wicket": "dist/bin.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsdown",
+    "test": "vitest run --project unit",
+    "test:security": "vitest run --project security",
+    "test:e2e": "vitest run --project e2e",
+    "test:spikes": "vitest run --project spikes",
+    "test:package": "node scripts/test-package.mjs",
+    "check:generated": "node scripts/check-generated.mjs",
+    "check:deps": "node scripts/check-deps.mjs",
+    "check:style": "node scripts/check-style.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
+    "ajv": "8.20.0",
+    "commander": "15.1.0",
+    "libpg-query": "18.3.0",
+    "minisearch": "7.3.0",
+    "re2js": "2.13.0",
+    "smol-toml": "1.9.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
+    "eslint": "10.17.0",
+    "eslint-config-prettier": "10.2.0",
+    "fast-check": "5.0.1",
+    "gpt-tokenizer": "4.1.2",
+    "prettier": "3.10.3",
+    "tsdown": "0.23.12",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "vitest": "5.1.2"
+  }
+}
