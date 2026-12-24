@@ -1,0 +1,1731 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/schema/wicket.schema.json",
+  "title": "wicket.yaml",
+  "description": "Configuration of mcp-wicket.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1,
+      "description": "Format version."
+    },
+    "unsafe": {
+      "description": "Needed for settings that weaken protection.",
+      "default": false,
+      "type": "boolean"
+    },
+    "surface": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "search lists a few meta-tools. direct lists every tool.",
+          "default": "search",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "search"
+                },
+                {
+                  "const": "direct"
+                }
+              ]
+            }
+          ]
+        },
+        "expose": {
+          "description": "Extra tools listed directly in search mode.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,23}\\.[A-Za-z0-9_.-]{1,128}$"
+          }
+        },
+        "search_limit": {
+          "description": "Most search results.",
+          "default": 8,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "additionalProperties": false
+    },
+    "servers": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^(?!wicket$)[a-z][a-z0-9-]{0,23}$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/stdioServer"
+          },
+          {
+            "$ref": "#/$defs/httpServer"
+          }
+        ]
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "description": "For calls that match no rule. allow needs unsafe: true.",
+          "default": "confirm",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "deny"
+                },
+                {
+                  "const": "confirm"
+                },
+                {
+                  "const": "allow"
+                }
+              ]
+            }
+          ]
+        },
+        "remember": {
+          "default": "session",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "none"
+                },
+                {
+                  "const": "session"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "lock": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Lockfile with the pinned tool definitions.",
+          "default": "wicket.lock.json",
+          "type": "string",
+          "pattern": "^\\P{Cc}+$"
+        },
+        "required": {
+          "description": "false needs unsafe: true.",
+          "default": true,
+          "type": "boolean"
+        },
+        "on_change": {
+          "description": "What to do with a changed definition. warn needs unsafe: true.",
+          "default": "block",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "block"
+                },
+                {
+                  "const": "warn"
+                }
+              ]
+            }
+          ]
+        },
+        "refresh": {
+          "default": "10m",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "confirm": {
+      "type": "object",
+      "properties": {
+        "unavailable": {
+          "description": "When the client cannot ask. allow needs unsafe: true.",
+          "default": "deny",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "deny"
+                },
+                {
+                  "const": "allow"
+                }
+              ]
+            }
+          ]
+        },
+        "timeout": {
+          "default": "5m",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "description": "When a secret is found in tool arguments.",
+          "default": "confirm",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "deny"
+                },
+                {
+                  "const": "confirm"
+                },
+                {
+                  "const": "allow"
+                }
+              ]
+            }
+          ]
+        },
+        "results": {
+          "description": "When a secret is found in a result.",
+          "default": "redact",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "redact"
+                },
+                {
+                  "const": "deny"
+                },
+                {
+                  "const": "allow"
+                }
+              ]
+            }
+          ]
+        },
+        "entropy": {
+          "description": "Where to look for long random strings.",
+          "default": "audit",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "off"
+                },
+                {
+                  "const": "audit"
+                },
+                {
+                  "const": "all"
+                }
+              ]
+            }
+          ]
+        },
+        "ignore_env": {
+          "description": "Variables that are not secrets.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^=\\s\\p{Cc}]+$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "audit": {
+      "type": "object",
+      "properties": {
+        "arguments": {
+          "default": "redacted",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "redacted"
+                },
+                {
+                  "const": "none"
+                }
+              ]
+            }
+          ]
+        },
+        "on_failure": {
+          "description": "When a receipt cannot be written.",
+          "default": "deny",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "deny"
+                },
+                {
+                  "const": "continue"
+                }
+              ]
+            }
+          ]
+        },
+        "max_file_size": {
+          "default": "10MiB",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1073741824
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,9}B|[1-9][0-9]{0,6}KiB|[1-9][0-9]{0,3}MiB|1GiB)$"
+            }
+          ]
+        },
+        "max_files": {
+          "default": 10,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "max_argument_bytes": {
+          "default": "1MiB",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1073741824
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,9}B|[1-9][0-9]{0,6}KiB|[1-9][0-9]{0,3}MiB|1GiB)$"
+            }
+          ]
+        },
+        "max_result_bytes": {
+          "default": "10MiB",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1073741824
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,9}B|[1-9][0-9]{0,6}KiB|[1-9][0-9]{0,3}MiB|1GiB)$"
+            }
+          ]
+        },
+        "max_array_items": {
+          "description": "Per array, in arguments.",
+          "default": 10000,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_object_keys": {
+          "description": "Per object, in arguments.",
+          "default": 1000,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_concurrent_calls": {
+          "default": 16,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "rules": {
+      "description": "Policy rules. Their order never matters.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/allowRule"
+          },
+          {
+            "$ref": "#/$defs/requireRule"
+          },
+          {
+            "$ref": "#/$defs/denyRule"
+          },
+          {
+            "$ref": "#/$defs/confirmRule"
+          },
+          {
+            "$ref": "#/$defs/redactRule"
+          }
+        ]
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "stdioServer": {
+      "type": "object",
+      "properties": {
+        "transport": {
+          "type": "string",
+          "const": "stdio",
+          "description": "Start a local process."
+        },
+        "command": {
+          "type": "string",
+          "pattern": "^(?:[^\\s\\p{Cc}]+|[^\\s\\p{Cc}/\\\\]*[/\\\\]\\P{Cc}*)$",
+          "description": "One executable. Not a shell string. Variables are not expanded here."
+        },
+        "args": {
+          "description": "Arguments. ${VAR} is expanded.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Environment variables for the server. ${VAR} is expanded in the values.",
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[^=\\s\\p{Cc}]+$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "start": {
+          "description": "When to start the server.",
+          "default": "lazy",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "lazy"
+                },
+                {
+                  "const": "eager"
+                }
+              ]
+            }
+          ]
+        },
+        "required": {
+          "description": "Stop if this server is not available.",
+          "default": false,
+          "type": "boolean"
+        },
+        "connect_timeout": {
+          "description": "Time limit for connecting.",
+          "default": "30s",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        },
+        "call_timeout": {
+          "description": "Time limit for one tool call.",
+          "default": "5m",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        },
+        "idle_timeout": {
+          "description": "Stop the server after this time without calls. Loses session state.",
+          "default": "off",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "off"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+            }
+          ]
+        },
+        "summary": {
+          "description": "Short text that helps the model find this server.",
+          "type": "string"
+        },
+        "allow_unknown_arguments": {
+          "description": "Accept arguments that the tool schema does not declare.",
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "transport": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "command": false
+            }
+          }
+        }
+      ]
+    },
+    "httpServer": {
+      "type": "object",
+      "properties": {
+        "transport": {
+          "type": "string",
+          "const": "http",
+          "description": "Connect over Streamable HTTP."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "HTTPS URL. HTTP is accepted for loopback addresses only. ${VAR} is expanded."
+        },
+        "headers": {
+          "description": "Static request headers. ${VAR} is expanded in the values.",
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?![Mm][Cc][Pp]-)[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "start": {
+          "description": "When to start the server.",
+          "default": "lazy",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "lazy"
+                },
+                {
+                  "const": "eager"
+                }
+              ]
+            }
+          ]
+        },
+        "required": {
+          "description": "Stop if this server is not available.",
+          "default": false,
+          "type": "boolean"
+        },
+        "connect_timeout": {
+          "description": "Time limit for connecting.",
+          "default": "30s",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        },
+        "call_timeout": {
+          "description": "Time limit for one tool call.",
+          "default": "5m",
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+        },
+        "idle_timeout": {
+          "description": "Stop the server after this time without calls. Loses session state.",
+          "default": "off",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "off"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,7}ms|[1-9][0-9]{0,4}s|[1-9][0-9]{0,3}m|[1-9][0-9]?h)$"
+            }
+          ]
+        },
+        "summary": {
+          "description": "Short text that helps the model find this server.",
+          "type": "string"
+        },
+        "allow_unknown_arguments": {
+          "description": "Accept arguments that the tool schema does not declare.",
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "transport": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "url": false
+            }
+          }
+        }
+      ]
+    },
+    "allowRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(?!default$)[a-z][a-z0-9-]{0,63}$",
+          "description": "Unique name of the rule."
+        },
+        "tools": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_.*?-]+$"
+          },
+          "description": "Tool globs, such as github.get_*. Matched exactly, including letter case."
+        },
+        "reason": {
+          "description": "Shown when this rule decides.",
+          "type": "string"
+        },
+        "effect": {
+          "type": "string",
+          "const": "allow"
+        },
+        "when": {
+          "description": "Conditions. All must hold.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/conditionInAllowAndRequire"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "id": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "tools": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "effect": false
+            }
+          }
+        }
+      ]
+    },
+    "conditionInAllowAndRequire": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Argument path, such as owner, options.force, files[0].path, files[*].path or [\"odd.key\"].",
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_-]*|\\[\"(?:[^\"\\\\]|\\\\.)*\"\\])(?:\\.[A-Za-z_][A-Za-z0-9_-]*|\\[(?:\"(?:[^\"\\\\]|\\\\.)*\"|0|[1-9][0-9]*|\\*)\\])*$"
+        },
+        "optional": {
+          "description": "The condition passes if the path is absent.",
+          "default": false,
+          "type": "boolean"
+        },
+        "allow_empty": {
+          "description": "An empty array is harmless. Valid only on a path with [*].",
+          "default": false,
+          "type": "boolean"
+        },
+        "equals": {
+          "$ref": "#/$defs/scalar"
+        },
+        "not_equals": {
+          "$ref": "#/$defs/scalar"
+        },
+        "in": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scalar"
+          }
+        },
+        "not_in": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scalar"
+          }
+        },
+        "glob": {
+          "description": "Matches the full string. * excludes /, ** includes it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "not_glob": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "regex": {
+          "description": "RE2 syntax. Matches the full string.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "not_regex": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "range": {
+          "description": "Inclusive numeric bounds.",
+          "minProperties": 1,
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false
+        },
+        "max_length": {
+          "description": "Longest accepted string or array.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exists": {
+          "description": "Whether the path is present. null counts as present.",
+          "type": "boolean"
+        },
+        "url": {
+          "$ref": "#/$defs/urlCheckInAllowAndRequire"
+        },
+        "fs_path": {
+          "$ref": "#/$defs/fsPathCheck"
+        },
+        "sql": {
+          "$ref": "#/$defs/sqlCheck"
+        }
+      },
+      "additionalProperties": false,
+      "description": "A path and exactly one operator.",
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "equals": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_equals": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "in": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_in": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "glob": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_glob": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "regex": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_regex": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "range": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "max_length": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "exists": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "url": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "fs_path": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "sql": false
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "not": {
+        "properties": {
+          "optional": {
+            "const": true
+          }
+        },
+        "allOf": [
+          {
+            "not": {
+              "properties": {
+                "exists": false
+              }
+            }
+          },
+          {
+            "not": {
+              "properties": {
+                "optional": false
+              }
+            }
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "path": false
+            }
+          }
+        }
+      ]
+    },
+    "scalar": {
+      "description": "A JSON scalar. Types are compared exactly, so 1 and \"1\" differ.",
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      ]
+    },
+    "urlCheckInAllowAndRequire": {
+      "type": "object",
+      "properties": {
+        "schemes": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "allOf": [
+              {
+                "anyOf": [
+                  {
+                    "const": "http"
+                  },
+                  {
+                    "const": "https"
+                  },
+                  {
+                    "const": "ws"
+                  },
+                  {
+                    "const": "wss"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "hosts": {
+          "description": "Host names, IP addresses, or *. and a parent domain.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:\\[[0-9a-f:.]+\\]|(?:\\*\\.)?[^\\s\\p{Cc}/?#@%\\\\:*[\\]]*[^\\s\\p{Cc}/?#@%\\\\:*[\\].])$"
+          }
+        },
+        "ports": {
+          "description": "Port numbers, or [\"*\"] for any port.",
+          "anyOf": [
+            {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            },
+            {
+              "minItems": 1,
+              "maxItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "const": "*"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "description": "Parsed URL check. Omitted schemes mean https only. Omitted ports mean the default port only.",
+      "minProperties": 1
+    },
+    "fsPathCheck": {
+      "type": "object",
+      "properties": {
+        "within": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?![\\s\\S]*\\/\\.\\.(?:\\/|$))\\/[^\\\\\\p{Cc}]*$"
+          },
+          "description": "Absolute root directories. The path must be a root or inside one."
+        },
+        "base": {
+          "description": "Directory for relative paths. Without it, a relative path never passes.",
+          "type": "string",
+          "pattern": "^(?![\\s\\S]*\\/\\.\\.(?:\\/|$))\\/[^\\\\\\p{Cc}]*$"
+        },
+        "exclude_globs": {
+          "description": "Forbidden locations, relative to each within directory.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^(?!(?:[\\s\\S]*\\/)?\\.{0,2}(?:\\/|$))[^\\\\\\p{Cc}]+$"
+          }
+        },
+        "resolve_symlinks": {
+          "description": "Follow links before the check. Must be false for HTTP servers.",
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Resolved filesystem path check. allow and require rules only.",
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "within": false
+            }
+          }
+        }
+      ]
+    },
+    "sqlCheck": {
+      "type": "object",
+      "properties": {
+        "dialect": {
+          "type": "string",
+          "const": "postgres"
+        },
+        "mode": {
+          "type": "string",
+          "const": "read_only"
+        },
+        "allow_functions": {
+          "description": "Extra functions, by unqualified name. Compared exactly.",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[\\p{L}_][\\p{L}\\p{N}_$]*$"
+          }
+        },
+        "allow_show": {
+          "description": "Accept SHOW statements.",
+          "default": false,
+          "type": "boolean"
+        },
+        "max_bytes": {
+          "description": "Longest accepted statement.",
+          "default": "64KiB",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 262144
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[1-9][0-9]{0,5}B|[1-9][0-9]{0,2}KiB)$"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "description": "Structural SQL check. Use a read-only database role as well.",
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "dialect": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "mode": false
+            }
+          }
+        }
+      ]
+    },
+    "requireRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(?!default$)[a-z][a-z0-9-]{0,63}$",
+          "description": "Unique name of the rule."
+        },
+        "tools": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_.*?-]+$"
+          },
+          "description": "Tool globs, such as github.get_*. Matched exactly, including letter case."
+        },
+        "reason": {
+          "description": "Shown when this rule decides.",
+          "type": "string"
+        },
+        "effect": {
+          "type": "string",
+          "const": "require"
+        },
+        "when": {
+          "description": "Conditions. All must hold.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/conditionInAllowAndRequire"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "Denies a call to a selected tool unless every condition holds. Never grants access.",
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "id": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "tools": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "effect": false
+            }
+          }
+        }
+      ]
+    },
+    "denyRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(?!default$)[a-z][a-z0-9-]{0,63}$",
+          "description": "Unique name of the rule."
+        },
+        "tools": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_.*?-]+$"
+          },
+          "description": "Tool globs, such as github.get_*. Matched exactly, including letter case."
+        },
+        "reason": {
+          "description": "Shown when this rule decides.",
+          "type": "string"
+        },
+        "effect": {
+          "type": "string",
+          "const": "deny"
+        },
+        "when": {
+          "description": "Conditions. All must hold.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/conditionInDenyAndConfirm"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "id": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "tools": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "effect": false
+            }
+          }
+        }
+      ]
+    },
+    "conditionInDenyAndConfirm": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Argument path, such as owner, options.force, files[0].path, files[*].path or [\"odd.key\"].",
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_-]*|\\[\"(?:[^\"\\\\]|\\\\.)*\"\\])(?:\\.[A-Za-z_][A-Za-z0-9_-]*|\\[(?:\"(?:[^\"\\\\]|\\\\.)*\"|0|[1-9][0-9]*|\\*)\\])*$"
+        },
+        "optional": {
+          "type": "boolean",
+          "const": false
+        },
+        "allow_empty": {
+          "description": "An empty array is harmless. Valid only on a path with [*].",
+          "default": false,
+          "type": "boolean"
+        },
+        "equals": {
+          "$ref": "#/$defs/scalar"
+        },
+        "not_equals": {
+          "$ref": "#/$defs/scalar"
+        },
+        "in": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scalar"
+          }
+        },
+        "not_in": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scalar"
+          }
+        },
+        "glob": {
+          "description": "Matches the full string. * excludes /, ** includes it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "not_glob": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "regex": {
+          "description": "RE2 syntax. Matches the full string.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "not_regex": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "range": {
+          "description": "Inclusive numeric bounds.",
+          "minProperties": 1,
+          "type": "object",
+          "properties": {
+            "min": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            }
+          },
+          "additionalProperties": false
+        },
+        "max_length": {
+          "description": "Longest accepted string or array.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exists": {
+          "description": "Whether the path is present. null counts as present.",
+          "type": "boolean"
+        },
+        "url": {
+          "$ref": "#/$defs/urlCheckInDenyAndConfirm"
+        }
+      },
+      "additionalProperties": false,
+      "description": "A path and exactly one operator.",
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "equals": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_equals": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "in": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_in": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "glob": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_glob": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "regex": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "not_regex": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "range": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "max_length": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "exists": false
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "not": {
+                "properties": {
+                  "url": false
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "path": false
+            }
+          }
+        }
+      ]
+    },
+    "urlCheckInDenyAndConfirm": {
+      "type": "object",
+      "properties": {
+        "schemes": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9+.-]*$"
+          }
+        },
+        "hosts": {
+          "description": "Host names, IP addresses, or *. and a parent domain.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:\\[[0-9a-f:.]+\\]|(?:\\*\\.)?[^\\s\\p{Cc}/?#@%\\\\:*[\\]]*[^\\s\\p{Cc}/?#@%\\\\:*[\\].])$"
+          }
+        },
+        "ports": {
+          "description": "Port numbers, or [\"*\"] for any port.",
+          "anyOf": [
+            {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            },
+            {
+              "minItems": 1,
+              "maxItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "const": "*"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "description": "Parsed URL check. Omitted schemes and ports mean any.",
+      "minProperties": 1
+    },
+    "confirmRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(?!default$)[a-z][a-z0-9-]{0,63}$",
+          "description": "Unique name of the rule."
+        },
+        "tools": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_.*?-]+$"
+          },
+          "description": "Tool globs, such as github.get_*. Matched exactly, including letter case."
+        },
+        "reason": {
+          "description": "Shown when this rule decides.",
+          "type": "string"
+        },
+        "effect": {
+          "type": "string",
+          "const": "confirm"
+        },
+        "when": {
+          "description": "Conditions. All must hold.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/conditionInDenyAndConfirm"
+          }
+        },
+        "remember": {
+          "description": "Whether one approval may cover the session.",
+          "default": "none",
+          "type": "string",
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "const": "none"
+                },
+                {
+                  "const": "session"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "id": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "tools": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "effect": false
+            }
+          }
+        }
+      ]
+    },
+    "redactRule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(?!default$)[a-z][a-z0-9-]{0,63}$",
+          "description": "Unique name of the rule."
+        },
+        "tools": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_.*?-]+$"
+          },
+          "description": "Tool globs, such as github.get_*. Matched exactly, including letter case."
+        },
+        "reason": {
+          "description": "Shown when this rule decides.",
+          "type": "string"
+        },
+        "effect": {
+          "type": "string",
+          "const": "redact"
+        },
+        "patterns": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              },
+              "regex": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Matches anywhere in the text."
+              }
+            },
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "not": {
+                  "properties": {
+                    "name": false
+                  }
+                }
+              },
+              {
+                "not": {
+                  "properties": {
+                    "regex": false
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "Replaces matches in results. Never changes a decision.",
+      "allOf": [
+        {
+          "not": {
+            "properties": {
+              "id": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "tools": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "effect": false
+            }
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "patterns": false
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "not": {
+        "properties": {
+          "version": false
+        }
+      }
+    }
+  ]
+}
