@@ -458,7 +458,7 @@ describe('single-call trace evaluation and Appendix A authoring note', () => {
     expect(evaluation.notes[0]).toContain('require rule');
 
     const trace = formatSingleCallTrace(evaluation);
-    expect(trace).toContain('CONFIRM');
+    expect(trace).toContain('CONFIRM github.create_pull_request');
     expect(trace).toContain('note');
     expect(trace).toContain('require rule');
   });

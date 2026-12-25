@@ -139,18 +139,22 @@ async function readArgsFile(filePath: string, maxBytes: number): Promise<string>
     if (stats.size > maxBytes) {
       throw new ArgsInputError(`arguments file exceeds ${String(maxBytes)} byte limit`);
     }
-    const buf = Buffer.alloc(maxBytes + 1);
+    const chunkSize = Math.min(64 * 1024, maxBytes + 1);
+    const chunks: Buffer[] = [];
     let length = 0;
-    while (length < buf.length) {
-      const { bytesRead } = await handle.read(buf, length, buf.length - length, null);
+    while (length <= maxBytes) {
+      const chunk = Buffer.allocUnsafe(Math.min(chunkSize, maxBytes + 1 - length));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
       if (bytesRead === 0) break;
+      chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
       length += bytesRead;
     }
     if (length > maxBytes) {
       throw new ArgsInputError(`arguments file exceeds ${String(maxBytes)} byte limit`);
     }
+    const bytes = chunks.length === 1 && chunks[0] !== undefined ? chunks[0] : Buffer.concat(chunks, length);
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, length));
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch {
       throw new ArgsInputError('arguments file is not valid UTF-8');
     }
@@ -230,7 +234,8 @@ async function buildCachedToolResolver(
   lockfileTools.sort(compareUtf16);
 
   const hasher = createDefinitionHasher();
-  const home = resolve(context.home ?? io.env['HOME'] ?? homedir());
+  const envHome = io.env['HOME'];
+  const home = resolve(context.home ?? (envHome !== undefined && envHome.length > 0 ? envHome : homedir()));
   const cacheDir =
     context.cacheDir !== undefined
       ? resolve(context.cacheDir)

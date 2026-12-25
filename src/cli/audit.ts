@@ -67,7 +67,11 @@ function formatSummaryLine(summary: AuditSummary): string {
 function serializeSummary(summary: AuditSummary): { readonly [k: string]: Json } {
   const byStatus: Record<string, Json> = {};
   for (const [k, v] of Object.entries(summary.byStatus)) {
-    byStatus[k] = v;
+    if (k === '__proto__') {
+      Object.defineProperty(byStatus, k, { value: v, enumerable: true, configurable: true, writable: true });
+    } else {
+      byStatus[k] = v;
+    }
   }
   return {
     total: summary.total,
@@ -95,7 +99,8 @@ export async function runAudit(
   context: AuditCommandContext = {},
 ): Promise<ExitCode> {
   const cwd = resolve(context.cwd ?? process.cwd());
-  const home = resolve(context.home ?? io.env['HOME'] ?? homedir());
+  const envHome = io.env['HOME'];
+  const home = resolve(context.home ?? (envHome !== undefined && envHome.length > 0 ? envHome : homedir()));
 
   const configOpt = options['config'] ?? 'wicket.yaml';
   const tailOpt = options['tail'] === true;
@@ -214,7 +219,7 @@ export async function runAudit(
     seenKeys.add(key);
 
     if (jsonOpt) {
-      io.stdout(`${JSON.stringify({ schemaVersion: 1, ...record })}\n`);
+      io.stdout(`${JSON.stringify({ ...record, schemaVersion: 1 })}\n`);
     } else {
       io.stdout(`${formatAuditRecord(record)}\n`);
     }

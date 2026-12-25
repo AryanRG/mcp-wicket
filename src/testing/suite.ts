@@ -1115,7 +1115,9 @@ export function formatSingleCallTrace(evaluation: SingleCallEvaluation): string 
   const padLabel = (label: string): string => label.padEnd(labelWidth);
 
   const lines: string[] = [];
-  lines.push(`${policy.decision.toUpperCase().padEnd(6)}${escapeForTerminal(tool)}`);
+  const tag = policy.decision.toUpperCase();
+  const prefix = tag.length < 6 ? tag.padEnd(6) : `${tag} `;
+  lines.push(`${prefix}${escapeForTerminal(tool)}`);
 
   const schemaText =
     schema.status === 'valid'
