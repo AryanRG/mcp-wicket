@@ -12,7 +12,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { ensureBuilt, runCli } from '../helpers/built-cli.ts';
 
-const STUBS = ['serve', 'lock', 'test', 'budget', 'audit'] as const;
+const STUBS = ['serve', 'lock', 'budget'] as const;
 const BASIC_STDIO = fileURLToPath(new URL('../fixtures/servers/basic-stdio.ts', import.meta.url));
 
 beforeAll(() => {
@@ -38,6 +38,21 @@ describe('built CLI', () => {
     expect(result.stdout.length).toBe(0);
     expect(result.stderr).toContain('mcp-wicket init:');
     expect(result.stderr).toContain('--from');
+  });
+
+  it('test without --suite or --tool exits 2 with a helpful usage error on stderr', async () => {
+    const result = await runCli(['test']);
+    expect(result.code).toBe(2);
+    expect(result.stdout.length).toBe(0);
+    expect(result.stderr).toContain('mcp-wicket test:');
+    expect(result.stderr).toContain('--suite');
+  });
+
+  it('audit with a missing config exits 2 with a helpful error on stderr', async () => {
+    const result = await runCli(['audit', '--config', 'nonexistent-wicket.yaml']);
+    expect(result.code).toBe(2);
+    expect(result.stdout.length).toBe(0);
+    expect(result.stderr).toContain('mcp-wicket audit:');
   });
 
   it('no command prints help to stderr and exits 2', async () => {
