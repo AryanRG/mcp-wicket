@@ -219,6 +219,27 @@ describe('catalog/WicketCatalog', () => {
     expect(catalog.resolveExposed('github__create_issue')?.id).toBe('github.create_issue');
   });
 
+  it('keeps an unlocked direct name stable when a denied tool would otherwise collide', () => {
+    policy.setOutlook('github.get.issue', 'deny');
+    const catalog = new WicketCatalog({
+      servers: new Map([['github', makeStdioServer('github')]]),
+      surface: defaultSurface({ mode: 'direct' }),
+      lock: defaultLock({ required: false }),
+      pinStore: new FakePinStore(),
+      hasher,
+      schemaValidator,
+      policy,
+    });
+    catalog.verifySnapshot(makeSnapshot('github', [getIssueDef]));
+    const changed = vi.fn();
+    catalog.onVisibleChange(changed);
+    const hidden = { ...getIssueDef, name: 'get.issue' };
+    catalog.verifySnapshot(makeSnapshot('github', [getIssueDef, hidden], 2));
+    expect(catalog.exposedEntries().map((entry) => entry.exposedName)).toEqual(['github__get_issue']);
+    expect(catalog.resolveExposed('github__get_issue')?.id).toBe('github.get_issue');
+    expect(changed).not.toHaveBeenCalled();
+  });
+
   it('reserves locked names when a newly allowed live tool collides with a hashed name', () => {
     const server = makeStdioServer('github');
     const locked = { ...getIssueDef, name: 'get.issue' };
@@ -533,11 +554,74 @@ describe('catalog/WicketCatalog', () => {
     });
   });
 
-  it('shares a retried first search list and freezes only the real exposed schemas', async () => {
+  it.each(['offline', 'stalled'])(
+    'keeps healthy tools and meta-tools when an optional server is %s',
+    async (failure) => {
+      const github = makeStdioServer('github');
+      const other = { ...makeStdioServer('other'), connectTimeoutMs: 100 };
+      const upstream = new ControlledUpstream();
+      const surface = defaultSurface({ expose: ['github.get_issue', 'other.create_issue'] });
+      const catalog = new WicketCatalog({
+        servers: new Map([
+          ['github', github],
+          ['other', other],
+        ]),
+        surface,
+        lock: defaultLock(),
+        pinStore: FakePinStore.from(hasher, {
+          github: { launch: hasher.launch(github), tools: [getIssueDef] },
+          other: { launch: hasher.launch(other), tools: [createIssueDef] },
+        }),
+        hasher,
+        schemaValidator,
+        policy,
+        upstream,
+      });
+      upstream.setHandler('github', async () => makeSnapshot('github', [getIssueDef]));
+      let resumeDiscovery: () => void = () => undefined;
+      upstream.setHandler('other', async () => {
+        if (failure === 'offline') throw new WicketError('UPSTREAM_UNAVAILABLE', 'offline');
+        await new Promise<void>((resolve) => {
+          resumeDiscovery = resolve;
+        });
+        return makeSnapshot('other', [createIssueDef]);
+      });
+      const builder = new SurfaceBuilder(surface, catalog);
+      const list = () => builder.listToolsWhenReady(new AbortController().signal);
+      vi.useFakeTimers();
+      try {
+        catalog.startBackgroundLoading();
+        const pending = list();
+        await vi.advanceTimersByTimeAsync(other.connectTimeoutMs);
+        const first = await pending;
+        expect(first.map((tool) => tool.name)).toEqual([
+          'wicket_search',
+          'wicket_describe',
+          'wicket_call',
+          'wicket_status',
+          'github__get_issue',
+        ]);
+        expect(first.at(-1)?.inputSchema).toEqual(getIssueDef.inputSchema);
+        // Timing out a list must leave the shared background discovery alive.
+        if (failure === 'stalled') {
+          resumeDiscovery();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(catalog.resolveCanonical('other.create_issue')?.definition).toEqual(createIssueDef);
+        }
+        expect(await list()).toEqual(first);
+        expect(upstream.connectCalls).toEqual(['github', 'other']);
+      } finally {
+        catalog.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('propagates required discovery failure and shares a retried first search list', async () => {
     const upstream = new ControlledUpstream();
     const surface = defaultSurface({ expose: ['github.get_issue'] });
     const catalog = new WicketCatalog({
-      servers: new Map([['github', makeStdioServer('github')]]),
+      servers: new Map([['github', { ...makeStdioServer('github'), required: true }]]),
       surface,
       lock: defaultLock({ required: false }),
       pinStore: new FakePinStore(),

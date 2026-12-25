@@ -275,6 +275,7 @@ export class UpstreamConnection {
   private closePromise: Promise<void> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private idleExpiredDuringRefresh = false;
+  private callsWaitingForRefresh = 0;
   private inFlightCalls = 0;
 
   private failureTimestamps: number[] = [];
@@ -429,7 +430,7 @@ export class UpstreamConnection {
         this._lastSnapshot = snapshot;
         if (this._state === 'verifying') {
           this._state = 'ready';
-          if (this.idleExpiredDuringRefresh) await this.shutdownForIdle();
+          this.resumeIdleShutdown();
         }
         return snapshot;
       } catch (error) {
@@ -471,9 +472,15 @@ export class UpstreamConnection {
       readonly onProgress?: (p: ProgressUpdate) => void;
     },
   ): Promise<UpstreamResult> {
-    // Wait for any in-flight verification refresh before checking pin generation.
+    // A queued call must get a chance to check its pin before idle shutdown.
     if (this.refreshPromise !== undefined) {
-      await this.refreshPromise;
+      this.callsWaitingForRefresh += 1;
+      try {
+        await this.refreshPromise;
+      } finally {
+        this.callsWaitingForRefresh -= 1;
+        this.resumeIdleShutdown();
+      }
     }
 
     if (
@@ -1111,7 +1118,14 @@ export class UpstreamConnection {
     this.backoffUntil = now + delayMs;
   }
 
-  private scheduleIdleTimer(): void {
+  private resumeIdleShutdown(): void {
+    if (!this.idleExpiredDuringRefresh || this.callsWaitingForRefresh > 0 || this._state !== 'ready') return;
+    // Preserve the elapsed deadline. A valid call clears the timer synchronously
+    // before sending. Stale pins and cancellations leave the idle check armed.
+    this.scheduleIdleTimer(0);
+  }
+
+  private scheduleIdleTimer(delayMs?: number): void {
     if (this._state !== 'ready' && this._state !== 'verifying') return;
     this.clearIdleTimer();
     const idleTimeoutMs = this.options.config.idleTimeoutMs;
@@ -1124,7 +1138,7 @@ export class UpstreamConnection {
         return;
       }
       void this.shutdownForIdle();
-    }, idleTimeoutMs);
+    }, delayMs ?? idleTimeoutMs);
     this.idleTimer.unref();
   }
 
@@ -1137,7 +1151,7 @@ export class UpstreamConnection {
   }
 
   private async shutdownForIdle(): Promise<void> {
-    if (this._state !== 'ready' || this.inFlightCalls > 0) return;
+    if (this._state !== 'ready' || this.inFlightCalls > 0 || this.callsWaitingForRefresh > 0) return;
     this._state = 'idle';
     await this.teardownActiveTransport();
   }

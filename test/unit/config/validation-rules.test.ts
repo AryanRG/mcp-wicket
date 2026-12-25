@@ -362,9 +362,7 @@ describe('conditions', () => {
 
   it.each(['deny', 'confirm'])('rejects fs_path and sql in a %s rule and shows a require rule', async (effect) => {
     const [path] = await issues(when('{ path: a, fs_path: { within: [/a] } }', effect));
-    expect(path).toMatch(
-      new RegExp(`^4:16 rules\\[0\\]\\.when\\[0\\]\\.fs_path fs_path cannot be used in a ${effect}`),
-    );
+    expect(path?.startsWith(`4:16 rules[0].when[0].fs_path fs_path cannot be used in a ${effect}`)).toBe(true);
     expect(path).toContain('effect: require');
     expect(path).toContain('exclude_globs');
     const [sql] = await issues(when('{ path: a, sql: { dialect: postgres, mode: read_only } }', effect));

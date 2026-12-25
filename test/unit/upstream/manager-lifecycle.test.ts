@@ -480,7 +480,7 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
     }
   });
 
-  it('honors an idle timeout that expires during a refresh', async () => {
+  it.each(['idle', 'waiting'])('honors idle expiry during a slow refresh with the client %s', async (state) => {
     let checks = 0;
     const manager = new UpstreamManager({
       servers: new Map([['idle', stdioConfig('idle', 'basic-stdio.ts', { idleTimeoutMs: 100 })]]),
@@ -493,8 +493,25 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
       },
     });
     try {
-      await manager.connect('idle');
-      await manager.refresh('idle');
+      const initial = await manager.connect('idle');
+      const echo = initial.tools.find((tool) => tool.name === 'echo');
+      if (echo === undefined) throw new Error('missing echo tool');
+      const tool = catalogTool('idle', echo);
+      const refresh = manager.refresh('idle');
+      if (state === 'waiting') {
+        const call = manager.call(
+          tool,
+          { text: 'queued' },
+          {
+            pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: initial.generation },
+            signal: new AbortController().signal,
+          },
+        );
+        const [, result] = await Promise.all([refresh, call]);
+        expect(result.content).toEqual([{ type: 'text', text: 'queued' }]);
+      } else {
+        await refresh;
+      }
       expect(checks).toBe(2);
       await waitUntil(() => manager.status('idle')?.state === 'idle', 2_000);
     } finally {

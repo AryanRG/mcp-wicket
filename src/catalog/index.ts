@@ -98,6 +98,8 @@ export {
 export type { SearchHit, SearchPolicyHint, SearchQueryOptions, SearchResult } from './search.js';
 
 export const MAX_DESCRIBE_TOOLS = 5;
+// Keep the first search listing responsive even if a server has a long connect timeout.
+const MAX_OPTIONAL_EXPOSE_WAIT_MS = 10_000;
 
 /** Minimal upstream dependency satisfied directly by UpstreamManager (Lane A). */
 export interface CatalogUpstreamSource {
@@ -452,19 +454,37 @@ export class WicketCatalog implements Catalog {
     }
     await Promise.all(
       [...missing].map(async (serverId) => {
+        const server = this.servers.get(serverId);
+        if (server === undefined) return;
+        // Limit only this list's wait. Background discovery and other callers can
+        // still finish the shared attempt after this surface has been frozen.
+        const waiter = new AbortController();
+        const abortWait = (): void => waiter.abort();
+        const timer = server.required
+          ? undefined
+          : setTimeout(abortWait, Math.min(server.connectTimeoutMs, MAX_OPTIONAL_EXPOSE_WAIT_MS));
+        timer?.unref();
+        signal.addEventListener('abort', abortWait, { once: true });
         try {
-          await this.runServerVerification(serverId, 'connect', signal, false);
+          if (signal.aborted) abortWait();
+          await this.runServerVerification(serverId, 'connect', waiter.signal, false);
         } catch (error) {
-          // No definition can be obtained from a permanently closed authentication circuit.
           if (
+            !server.required &&
+            !signal.aborted &&
             error instanceof WicketError &&
-            error.code === 'UPSTREAM_AUTH_REQUIRED' &&
-            !this.servers.get(serverId)?.required
+            (error.code === 'UPSTREAM_UNAVAILABLE' || error.code === 'UPSTREAM_AUTH_REQUIRED')
           ) {
+            this.logger?.log('warn', 'omitting unavailable optional tools from the search surface', {
+              server: serverId,
+              code: error.code,
+            });
             return;
           }
-          // A later list can retry. Never freeze a placeholder on a transient failure.
           throw new WicketError('UPSTREAM_UNAVAILABLE', 'Exposed tool definitions are not yet available.');
+        } finally {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', abortWait);
         }
       }),
     );
@@ -895,7 +915,9 @@ export class WicketCatalog implements Catalog {
 
     if (this.surface.mode === 'direct' && (!this.lock.required || this.lock.onChange === 'warn')) {
       // Rebuild from current tools, retaining reservations even for missing locked tools.
-      const liveIds = [...this.tools.values()].filter((tool) => tool.state === 'available').map((tool) => tool.id);
+      const liveIds = [...this.tools.values()]
+        .filter((tool) => tool.state === 'available' && this.policy.outlook(tool.id) !== 'deny')
+        .map((tool) => tool.id);
       this.nameAssignment = assignExposedNames(liveIds, this.lockedNames);
       this.surfaceExposedMap = this.nameAssignment.exposedToCanonical;
     }
@@ -1183,7 +1205,8 @@ export class WicketCatalog implements Catalog {
     for (const tool of this.list()) {
       if (tool.state !== 'available') continue;
       if (this.policy.outlook(tool.id) === 'deny') continue;
-      parts.push(`${tool.id}:${tool.definitionHash}:${tool.definition !== undefined ? '1' : '0'}`);
+      const name = this.surface.mode === 'direct' ? (this.exposedName(tool.id) ?? '') : '';
+      parts.push(`${tool.id}:${name}:${tool.definitionHash}:${tool.definition !== undefined ? '1' : '0'}`);
     }
     return parts.join('\n');
   }
