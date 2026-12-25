@@ -211,6 +211,61 @@ describe('wildcards', () => {
     expect(await holds('deny', when('u[*]', url('a.example')), args, validators)).toBe(true);
     expect(calls).toBe(3);
   });
+
+  it('makes zero validator calls when MAX_WILDCARD_ELEMENTS is exceeded', async () => {
+    let sqlCalls = 0;
+    let fsCalls = 0;
+    let urlCalls = 0;
+    const validators = {
+      sql: (): Promise<Verdict> => {
+        sqlCalls += 1;
+        return Promise.resolve('pass');
+      },
+      fsPath: (): Promise<Verdict> => {
+        fsCalls += 1;
+        return Promise.resolve('pass');
+      },
+      url: (): Verdict => {
+        urlCalls += 1;
+        return 'fail';
+      },
+    };
+    const overLimit = { items: new Array<string>(100_001).fill('SELECT 1') };
+
+    expect(await holds('require', when('items[*]', sql()), overLimit, validators)).toBe(false);
+    expect(sqlCalls).toBe(0);
+
+    expect(await holds('require', when('items[*]', fsPath()), overLimit, validators)).toBe(false);
+    expect(fsCalls).toBe(0);
+
+    expect(await holds('deny', when('items[*]', url('a.example')), overLimit, validators)).toBe(true);
+    expect(urlCalls).toBe(0);
+  });
+
+  it('short-circuits synchronous missing or wrong-type elements in grant rules before calling hooks', async () => {
+    let calls = 0;
+    const validators = {
+      fsPath: (): Promise<Verdict> => {
+        calls += 1;
+        return Promise.resolve('pass');
+      },
+    };
+
+    expect(
+      await holds(
+        'require',
+        when('files[*].path', fsPath()),
+        { files: [{ path: '/work/site/a' }, { other: 1 }] },
+        validators,
+      ),
+    ).toBe(false);
+    expect(calls).toBe(0);
+
+    expect(
+      await holds('require', when('files[*].path', fsPath()), { files: [{ path: '/work/site/a' }, null] }, validators),
+    ).toBe(false);
+    expect(calls).toBe(0);
+  });
 });
 
 describe('several conditions', () => {
