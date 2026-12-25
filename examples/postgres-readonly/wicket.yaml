@@ -1,0 +1,42 @@
+version: 1
+
+servers:
+  postgres:
+    transport: stdio
+    command: postgres-mcp
+    args: ["--access-mode=restricted"]
+    env:
+      DATABASE_URI: "${WAREHOUSE_READONLY_URL}"
+
+defaults:
+  action: deny
+
+rules:
+  - id: read-only-sql
+    effect: require
+    tools: ["postgres.*"]
+    when:
+      - path: sql
+        sql: { dialect: postgres, mode: read_only, max_bytes: 64KiB }
+    reason: Submit one read-only PostgreSQL statement.
+
+  - id: analytics
+    effect: allow
+    tools: ["postgres.execute_sql", "postgres.explain_query"]
+
+  - id: plan-options
+    effect: require
+    tools: ["postgres.explain_query"]
+    when:
+      - { path: analyze, in: [true, false], optional: true }
+      - { path: hypothetical_indexes, exists: false }
+    reason: Use a boolean analyze flag and omit hypothetical indexes.
+
+  # The server adds EXPLAIN ANALYZE to the checked SELECT after approval.
+  - id: approve-analysis
+    effect: confirm
+    tools: ["postgres.explain_query"]
+    when:
+      - { path: analyze, equals: true }
+    remember: none
+    reason: EXPLAIN ANALYZE runs the query to collect timing data.

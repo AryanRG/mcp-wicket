@@ -1,0 +1,62 @@
+version: 1
+
+cases:
+  - name: aggregate sales by region
+    tool: postgres.execute_sql
+    args: { sql: "SELECT region, sum(total) FROM orders GROUP BY region" }
+    expect: { decision: allow, rule: analytics }
+
+  - name: count orders using a read-only CTE
+    tool: postgres.execute_sql
+    args: { sql: "WITH recent AS (SELECT * FROM orders WHERE created_at >= CURRENT_DATE) SELECT count(*) FROM recent" }
+    expect: { decision: allow, rule: analytics }
+
+  - name: get a cost estimate without running the query
+    tool: postgres.explain_query
+    args: { sql: "SELECT count(*) FROM orders", analyze: false }
+    expect: { decision: allow, rule: analytics }
+
+  - name: measuring actual execution time requires approval
+    tool: postgres.explain_query
+    args: { sql: "SELECT count(*) FROM orders", analyze: true }
+    expect: { decision: confirm, rule: approve-analysis }
+
+  - name: raw EXPLAIN ANALYZE is never accepted as read-only SQL
+    tool: postgres.execute_sql
+    args: { sql: "EXPLAIN ANALYZE SELECT count(*) FROM orders" }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: a write cannot be approved through the planner
+    tool: postgres.explain_query
+    args: { sql: "UPDATE orders SET total = 0", analyze: true }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: index simulation is outside this policy
+    tool: postgres.explain_query
+    args: { sql: "SELECT id FROM orders", hypothetical_indexes: [{ table: orders, columns: [id] }] }
+    expect: { decision: deny, rule: plan-options }
+
+  - name: inserting new orders is denied
+    tool: postgres.execute_sql
+    args: { sql: "INSERT INTO orders (id, total) VALUES (42, 25)" }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: schema changes are denied
+    tool: postgres.execute_sql
+    args: { sql: "ALTER TABLE orders ADD COLUMN notes text" }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: COPY is denied even when its source is a SELECT
+    tool: postgres.execute_sql
+    args: { sql: "COPY (SELECT id FROM orders) TO STDOUT" }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: a SELECT with a writable CTE is denied
+    tool: postgres.execute_sql
+    args: { sql: "WITH removed AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM removed" }
+    expect: { decision: deny, rule: read-only-sql }
+
+  - name: two statements are denied even when both are reads
+    tool: postgres.execute_sql
+    args: { sql: "SELECT 1; SELECT 2" }
+    expect: { decision: deny, rule: read-only-sql }

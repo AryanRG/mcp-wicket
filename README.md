@@ -116,6 +116,11 @@ node dist/bin.js test \
   --require-coverage
 ```
 
+For a single server, try [read-only PostgreSQL analytics](examples/postgres-readonly/),
+[GitHub access for one organization](examples/github-scoped/), or
+[filesystem access for one workspace](examples/filesystem-sandbox/).
+Each example includes a policy, an offline suite, and setup instructions.
+
 ## Limitations
 
 `mcp-wicket` checks MCP calls that pass through it. See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md) for the full threat model.

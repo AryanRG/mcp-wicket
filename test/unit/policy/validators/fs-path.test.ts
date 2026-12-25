@@ -122,6 +122,25 @@ describe('validateFsPath: containment and exclusions', () => {
 });
 
 describe('validateFsPath: symlink resolution', () => {
+  it('checks exclusions on the remaining path after resolving a parent link', async () => {
+    const fs = workSiteInspector();
+    fs.link('/work/site/sub/root', '.././');
+    const opts = check({ base: '/work/site/sub' });
+
+    expect(await validateFsPath('./root//index.html', opts, fs)).toBe('pass');
+    expect(await validateFsPath('./root//private/key.pem', opts, fs)).toBe('fail');
+  });
+
+  it('resolves a symlinked base again when its target changes between calls', async () => {
+    const fs = workSiteInspector();
+    const opts = check({ base: '/work/site/current' });
+    fs.link('/work/site/current', 'sub');
+    expect(await validateFsPath('a.txt', opts, fs)).toBe('pass');
+
+    fs.link('/work/site/current', '/work/archive');
+    expect(await validateFsPath('a.txt', opts, fs)).toBe('fail');
+  });
+
   it('follows relative and absolute links and catches chains through excluded names', async () => {
     const fs = workSiteInspector();
     fs.entry('/work/site/vault');

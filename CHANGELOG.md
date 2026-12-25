@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Example policies and offline test suites for read-only PostgreSQL analytics, GitHub access scoped to one organization, and filesystem access scoped to one workspace.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

@@ -1,0 +1,32 @@
+version: 1
+
+servers:
+  files:
+    transport: stdio
+    command: mcp-server-filesystem
+    args: ["/work/project"]
+
+defaults:
+  action: deny
+
+rules:
+  - id: workspace-path
+    effect: require
+    tools: ["files.*"]
+    when:
+      - path: path
+        fs_path:
+          within: ["/work/project"]
+          exclude_globs: ["**/.env*", "**/.git", "**/.ssh"]
+          resolve_symlinks: true
+    reason: Use an absolute workspace path outside environment files, Git metadata and SSH directories.
+
+  - id: workspace-reads
+    effect: allow
+    tools: ["files.read_text_file", "files.list_directory"]
+
+  - id: approve-writes
+    effect: confirm
+    tools: ["files.write_file", "files.edit_file"]
+    remember: none
+    reason: Review each change before writing to the workspace.
