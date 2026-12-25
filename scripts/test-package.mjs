@@ -7,7 +7,6 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const STUBS = ['budget'];
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const failures = [];
@@ -186,14 +185,76 @@ try {
     `exit ${String(version.status)}, stdout ${JSON.stringify(version.stdout.trim())}`,
   );
 
-  for (const name of STUBS) {
-    const result = cli([name]);
-    check(
-      `${name} exits 70 with the stub message`,
-      result.status === 70 && result.stderr.includes(`mcp-wicket ${name}: not implemented yet`),
-      `exit ${String(result.status)}`,
-    );
+  const budgetMissing = cli(['budget', '--config', 'missing-wicket.yaml']);
+  check(
+    'budget with missing config exits 2 and writes zero bytes to stdout',
+    budgetMissing.status === 2 &&
+      budgetMissing.stderr.includes('mcp-wicket budget:') &&
+      budgetMissing.stdout.length === 0,
+    `exit ${String(budgetMissing.status)}`,
+  );
+
+  // Tiny self-contained JSON-RPC stdio MCP server to verify bundled o200k_base tokenizer in packed tarball.
+  const tinyMcpScript = join(projectDir, 'tiny-mcp.mjs');
+  writeFileSync(
+    tinyMcpScript,
+    [
+      "import { createInterface } from 'node:readline';",
+      'const rl = createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "tiny", version: "1.0.0" } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping", description: "Return pong.", inputSchema: { type: "object", properties: {} } }] } }) + "\\n");',
+      '  }',
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const budgetConfig = join(projectDir, 'budget-wicket.yaml');
+  writeFileSync(
+    budgetConfig,
+    [
+      'version: 1',
+      'surface:',
+      '  mode: search',
+      'servers:',
+      '  tiny:',
+      '    transport: stdio',
+      `    command: ${JSON.stringify(process.execPath)}`,
+      `    args: [${JSON.stringify(tinyMcpScript)}]`,
+      '',
+    ].join('\n'),
+  );
+  const budgetRun = cli(['budget', '--config', budgetConfig, '--calls', '1', '--by-tool', '--json']);
+  let budgetOk = false;
+  if (budgetRun.status === 0) {
+    try {
+      const parsed = JSON.parse(budgetRun.stdout);
+      budgetOk =
+        parsed.schemaVersion === 1 &&
+        parsed.tokenizer === 'o200k_base' &&
+        parsed.totals?.tools === 1 &&
+        parsed.comparisons?.vsEager?.atStart?.costsMore === true &&
+        Array.isArray(parsed.byTool) &&
+        parsed.byTool.length === 1;
+    } catch {
+      budgetOk = false;
+    }
   }
+  check(
+    'budget measures live stdio server with bundled o200k_base tokenizer and reports extra cost honestly',
+    budgetOk,
+    `exit ${String(budgetRun.status)}, stderr=${budgetRun.stderr.trim().slice(0, 200)}`,
+  );
+
+  const budgetFailOver = cli(['budget', '--config', budgetConfig, '--fail-over', '1']);
+  check(
+    'budget --fail-over exits 1 when start cost exceeds threshold',
+    budgetFailOver.status === 1 && budgetFailOver.stdout.includes('o200k_base'),
+    `exit ${String(budgetFailOver.status)}`,
+  );
 
   const initUsage = cli(['init']);
   check(
