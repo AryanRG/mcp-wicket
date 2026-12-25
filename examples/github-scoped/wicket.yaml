@@ -1,0 +1,48 @@
+version: 1
+
+servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${GITHUB_TOKEN}"
+
+defaults:
+  action: deny
+
+rules:
+  - id: org-repositories
+    effect: require
+    tools: ["github.*"]
+    when:
+      - { path: owner, equals: acme }
+      - { path: repo, regex: "[A-Za-z0-9_.-]+" }
+      - { path: repo, not_in: [".", ".."] }
+    reason: Specify acme as the owner and a single repository name.
+
+  - id: inspect-repository
+    effect: allow
+    tools:
+      - github.get_file_contents
+      - github.list_issues
+      - github.issue_read
+      - github.list_pull_requests
+      - github.pull_request_read
+
+  - id: pr-destinations
+    effect: require
+    tools: ["github.create_pull_request"]
+    when:
+      - { path: repo, in: [web, docs] }
+    reason: Only web and docs accept new pull requests from this client.
+
+  - id: approve-pr
+    effect: confirm
+    tools: ["github.create_pull_request"]
+    remember: none
+    reason: Review the target repository, branches and description before opening this PR.
+
+  - id: no-push-or-delete
+    effect: deny
+    tools: ["github.*push*", "github.delete_*"]
+    reason: Pushes and deletions must happen outside this client.

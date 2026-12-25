@@ -1,0 +1,72 @@
+version: 1
+
+cases:
+  - name: inspect a file in a repository outside the PR list
+    tool: github.get_file_contents
+    args: { owner: acme, repo: mobile, path: README.md }
+    expect: { decision: allow, rule: inspect-repository }
+
+  - name: list issues across another team in the organization
+    tool: github.list_issues
+    args: { owner: acme, repo: data-tools }
+    expect: { decision: allow, rule: inspect-repository }
+
+  - name: inspect one issue
+    tool: github.issue_read
+    args: { owner: acme, repo: docs, method: get, issue_number: 42 }
+    expect: { decision: allow, rule: inspect-repository }
+
+  - name: list pull requests
+    tool: github.list_pull_requests
+    args: { owner: acme, repo: web }
+    expect: { decision: allow, rule: inspect-repository }
+
+  - name: review a diff
+    tool: github.pull_request_read
+    args: { owner: acme, repo: mobile, method: get_diff, pullNumber: 17 }
+    expect: { decision: allow, rule: inspect-repository }
+
+  - name: a repository with the same name under another owner is out of scope
+    tool: github.list_issues
+    args: { owner: other, repo: web }
+    expect: { decision: deny, rule: org-repositories }
+
+  - name: a repository name cannot contain another owner
+    tool: github.list_pull_requests
+    args: { owner: acme, repo: other/web }
+    expect: { decision: deny, rule: org-repositories }
+
+  - name: opening a PR needs approval even for a draft
+    tool: github.create_pull_request
+    args: { owner: acme, repo: docs, title: Fix link, head: fix-link, base: main, draft: true }
+    expect: { decision: confirm, rule: approve-pr }
+
+  - name: a repository outside the PR list is read-only
+    tool: github.create_pull_request
+    args: { owner: acme, repo: mobile, title: Fix link, head: fix-link, base: main }
+    expect: { decision: deny, rule: pr-destinations }
+
+  - name: an approved repository name does not override the owner
+    tool: github.create_pull_request
+    args: { owner: other, repo: web, title: Fix link, head: fix-link, base: main }
+    expect: { decision: deny, rule: org-repositories }
+
+  - name: force pushes are denied
+    tool: github.force_push
+    args: { owner: acme, repo: web, branch: main }
+    expect: { decision: deny, rule: no-push-or-delete }
+
+  - name: deleting a branch is denied
+    tool: github.delete_branch
+    args: { owner: acme, repo: web, branch: fix-link }
+    expect: { decision: deny, rule: no-push-or-delete }
+
+  - name: deleting a repository is denied
+    tool: github.delete_repository
+    args: { owner: acme, repo: docs }
+    expect: { decision: deny, rule: no-push-or-delete }
+
+  - name: creating PRs does not grant merge permission
+    tool: github.merge_pull_request
+    args: { owner: acme, repo: web, pullNumber: 17 }
+    expect: { decision: deny, rule: default }

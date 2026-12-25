@@ -118,6 +118,32 @@ describe('validateSqlAst: roots, allowlist, functions and bounds', () => {
     ).toBe('fail');
   });
 
+  it('checks every CTE in a SELECT wrapped by EXPLAIN', () => {
+    const explain = (secondQuery: Json): Json => {
+      const ctes: Json[] = [
+        { CommonTableExpr: { ctename: 'recent', ctequery: { SelectStmt: {} } } },
+        { CommonTableExpr: { ctename: 'totals', ctequery: secondQuery } },
+      ];
+      const query = { SelectStmt: { withClause: { ctes } } };
+      return { stmts: [{ stmt: { ExplainStmt: { query } } }] };
+    };
+
+    expect(validateSqlAst(explain({ SelectStmt: {} }), check())).toBe('pass');
+    expect(validateSqlAst(explain({ UpdateStmt: {} }), check())).toBe('fail');
+  });
+
+  it('checks both inline SELECT branches of a UNION for row locks', () => {
+    const union = (larg: Json, rarg: Json): Json => ({
+      stmts: [{ stmt: { SelectStmt: { op: 'SETOP_UNION', all: true, larg, rarg } } }],
+    });
+    const read = { targetList: [{ ResTarget: { val: { A_Const: { ival: { ival: 1 } } } } }] };
+    const locked = { ...read, lockingClause: [{ LockingClause: { strength: 'LCS_FORUPDATE' } }] };
+
+    expect(validateSqlAst(union(read, read), check())).toBe('pass');
+    expect(validateSqlAst(union(locked, read), check())).toBe('fail');
+    expect(validateSqlAst(union(read, locked), check())).toBe('fail');
+  });
+
   it('gates VariableShowStmt on allowShow', () => {
     const showAst: Json = { stmts: [{ stmt: { VariableShowStmt: { name: 'work_mem' } } }] };
     expect(validateSqlAst(showAst, check({ allowShow: false }))).toBe('fail');

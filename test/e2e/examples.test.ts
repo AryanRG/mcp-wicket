@@ -1,7 +1,7 @@
 /**
  * End-to-end validation of committed examples/ and the README budget fixture.
- * Ensures examples/basic/ stays valid with 100% rule coverage offline (no upstream
- * secrets exported) and the README o200k_base budget figures stay reproducible.
+ * Checks each policy offline with 100% rule coverage and no upstream secrets.
+ * Keeps the README o200k_base budget figures reproducible.
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -44,20 +44,25 @@ function runCli(args: readonly string[]) {
 }
 
 describe('committed examples and README budget fixture', () => {
-  it('examples/basic passes offline with --require-coverage and 100% rule coverage', () => {
+  it.each<[string, number]>([
+    ['basic', 20],
+    ['postgres-readonly', 12],
+    ['github-scoped', 14],
+    ['filesystem-sandbox', 14],
+  ])('examples/%s passes offline with --require-coverage and 100% rule coverage', (example, minimumCases) => {
     expect(existsSync(BIN), 'run npm run build before test:e2e').toBe(true);
 
     const res = runCli([
       'test',
       '--config',
-      'examples/basic/wicket.yaml',
+      `examples/${example}/wicket.yaml`,
       '--suite',
-      'examples/basic/wicket.test.yaml',
+      `examples/${example}/wicket.test.yaml`,
       '--require-coverage',
       '--json',
     ]);
 
-    expect(res.status, res.stderr).toBe(0);
+    expect(res.status, res.stderr + res.stdout).toBe(0);
     const parsed = JSON.parse(res.stdout) as {
       schemaVersion: number;
       ok: boolean;
@@ -67,7 +72,9 @@ describe('committed examples and README budget fixture', () => {
     expect(parsed.schemaVersion).toBe(1);
     expect(parsed.ok).toBe(true);
     expect(parsed.summary.failed).toBe(0);
-    expect(parsed.summary.total).toBeGreaterThanOrEqual(20);
+    expect(parsed.summary.total).toBeGreaterThanOrEqual(minimumCases);
+    expect(parsed.summary.passed).toBe(parsed.summary.total);
+    expect(parsed.coverage.totalRules).toBeGreaterThan(0);
     expect(parsed.coverage.coveredRules).toBe(parsed.coverage.totalRules);
     expect(parsed.coverage.coveragePercent).toBe(100);
     expect(parsed.coverage.uncoveredRules).toEqual([]);

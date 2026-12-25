@@ -1,0 +1,77 @@
+version: 1
+
+symlinks:
+  /work/project/docs/intro.md: ../README.md
+  /work/project/settings: .env.local
+  /work/project/reports: /work/archive
+
+cases:
+  - name: read a text file inside the workspace
+    tool: files.read_text_file
+    args: { path: /work/project/src/main.ts }
+    expect: { decision: allow, rule: workspace-reads }
+
+  - name: list the workspace root
+    tool: files.list_directory
+    args: { path: /work/project }
+    expect: { decision: allow, rule: workspace-reads }
+
+  - name: a relative link target can stay in the workspace
+    tool: files.read_text_file
+    args: { path: /work/project/docs/intro.md }
+    expect: { decision: allow, rule: workspace-reads }
+
+  - name: a sibling with a similar name is outside the workspace
+    tool: files.read_text_file
+    args: { path: /work/project-old/README.md }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: a relative input has no configured base directory
+    tool: files.read_text_file
+    args: { path: src/main.ts }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: a nested environment file is excluded
+    tool: files.read_text_file
+    args: { path: /work/project/api/.env }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: a link cannot grant access to an environment file
+    tool: files.read_text_file
+    args: { path: /work/project/settings }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: Git metadata is excluded after normalizing the path
+    tool: files.read_text_file
+    args: { path: /work/project//./.git/config }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: home directory expansion is denied
+    tool: files.read_text_file
+    args: { path: "~/.ssh/config" }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: SSH directories are excluded even inside the workspace
+    tool: files.list_directory
+    args: { path: /work/project/.ssh }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: a new report needs approval
+    tool: files.write_file
+    args: { path: /work/project/summary.md, content: "Weekly sales" }
+    expect: { decision: confirm, rule: approve-writes }
+
+  - name: editing an existing file also needs approval
+    tool: files.edit_file
+    args: { path: /work/project/README.md, edits: [{ oldText: Setup, newText: Installation }] }
+    expect: { decision: confirm, rule: approve-writes }
+
+  - name: a link to an external directory blocks writes before approval
+    tool: files.write_file
+    args: { path: /work/project/reports/summary.md, content: "Weekly sales" }
+    expect: { decision: deny, rule: workspace-path }
+
+  - name: a move needs separate checks for its source and destination
+    tool: files.move_file
+    args: { source: /work/project/summary.md, destination: /work/project/notes.md }
+    expect: { decision: deny, rule: workspace-path }

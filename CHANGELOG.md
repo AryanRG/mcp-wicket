@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- Example policies and offline test suites for read-only PostgreSQL analytics, GitHub access scoped to one organization, and filesystem access scoped to one workspace.
+
 - **Policy engine and configuration (`wicket.yaml`):** strict YAML loader with line/column diagnostics, `${VAR}` and `${VAR:-default}` expansion, generated JSON Schema (`schema/wicket.schema.json`), order-independent rule precedence (`deny` > unsatisfied `require` > `confirm` > `allow` > `defaults.action`), scalar/glob/RE2 regex/range/max_length/exists operators, array wildcards (`[*]`) with `optional` and `allow_empty`, and NFKC case folding.
 - **Structural validators:**
   - `fs_path`: segment-by-segment symlink and dangling-link walk, resolved roots, and case-folded `exclude_globs` checks across input, intermediate links, resolved path, and parents.

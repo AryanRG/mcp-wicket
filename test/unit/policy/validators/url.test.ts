@@ -39,6 +39,13 @@ describe('validateUrl: effect-dependent defaults', () => {
     );
   });
 
+  it('uses the selected scheme to fill an omitted port before checking an explicit port list', () => {
+    const check: UrlCheck = { schemes: ['ws', 'wss'], hosts: ['chat.example.com'], ports: [443] };
+    expect(validateUrl('wss://chat.example.com/room', check, 'grant')).toBe('pass');
+    expect(validateUrl('ws://chat.example.com/room', check, 'grant')).toBe('fail');
+    expect(validateUrl('ws://chat.example.com:443/room', check, 'grant')).toBe('pass');
+  });
+
   it('compares schemes before hosts and treats non-web schemes with hosts/ports as unclear', () => {
     // Scheme not listed: condition does not match, whatever the host is.
     expect(validateUrl('https://localhost./', { schemes: ['http'], hosts: ['localhost'] }, 'restrict')).toBe('fail');
@@ -95,6 +102,9 @@ describe('validateUrl: raw string checks before parsing', () => {
     }
 
     expect(validateUrl('https://api.example.com/@user/file%20name?q=a%20b', check, 'grant')).toBe('pass');
+    // A query or fragment can end the authority even when there is no slash.
+    expect(validateUrl('https://api.example.com?author=@team', check, 'grant')).toBe('pass');
+    expect(validateUrl('https://api.example.com#section%202', check, 'grant')).toBe('pass');
   });
 });
 
@@ -194,6 +204,14 @@ describe('validateUrl: host normalization, wildcards and IP handling', () => {
       expect(validateUrl('https://api.example.com/', { hosts: [host] }, 'grant'), host).toBe('unclear');
       expect(validateUrl('https://api.example.com/', { hosts: [host] }, 'restrict'), host).toBe('unclear');
     }
+  });
+
+  it('distinguishes a disallowed IPv6 port from a malformed or out-of-range port', () => {
+    const check: UrlCheck = { hosts: ['[2001:db8::1]'], ports: [65535] };
+    expect(validateUrl('https://[2001:db8::1]:65535/', check, 'grant')).toBe('pass');
+    expect(validateUrl('https://[2001:db8::1]:443/', check, 'grant')).toBe('fail');
+    expect(validateUrl('https://[2001:db8::1]:65536/', check, 'grant')).toBe('unclear');
+    expect(validateUrl('https://[2001:db8::1]:abc/', check, 'grant')).toBe('unclear');
   });
 
   it('rejects explicit port 0 unconditionally as unclear even with ports: any', () => {
