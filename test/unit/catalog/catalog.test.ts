@@ -16,6 +16,7 @@ import { SurfaceBuilder } from '../../../src/proxy/surface.ts';
 import type { UpstreamSnapshot, UpstreamStatus } from '../../../src/upstream/connection.ts';
 import type { ListChangeReason } from '../../../src/upstream/list-changes.ts';
 import { UpstreamManager } from '../../../src/upstream/manager.ts';
+import { groupAlive } from '../../../src/upstream/stdio-transport.ts';
 import {
   FakeDefinitionHasher,
   FakeLogger,
@@ -24,6 +25,7 @@ import {
   FakeSchemaValidator,
 } from '../../fakes/index.ts';
 import { LARGE_CATALOG_SINGLE_SERVER_TOOLS } from '../../fixtures/servers/large-catalog.ts';
+import { stdioConfig, waitUntil } from '../upstream/helpers.ts';
 
 const LARGE_CATALOG_SCRIPT = fileURLToPath(new URL('../../fixtures/servers/large-catalog.ts', import.meta.url));
 
@@ -890,6 +892,49 @@ describe('catalog/WicketCatalog', () => {
       ).toBe(true);
 
       catalog.dispose();
+    }
+  });
+
+  it('lets an idle upstream shut down when a poll queues behind a slow refresh', async () => {
+    const servers = new Map([['demo', stdioConfig('demo', 'basic-stdio.ts', { idleTimeoutMs: 100 })]]);
+    const lock = defaultLock({ required: false, refreshMs: 200 });
+    let checks = 0;
+    let polled = false;
+    const manager = new UpstreamManager({
+      servers,
+      hasher,
+      refreshMs: lock.refreshMs,
+      onVerify: async () => {
+        checks += 1;
+        // Keep the refresh open across the idle deadline and an actual poll.
+        if (checks === 2) await waitUntil(() => polled, 2_000);
+        return false;
+      },
+    });
+    const catalog = new WicketCatalog({
+      servers,
+      surface: defaultSurface(),
+      lock,
+      pinStore: new FakePinStore(),
+      hasher,
+      schemaValidator,
+      policy,
+      upstream: manager,
+    });
+    const unsubscribe = manager.onToolsChanged((_id, reason) => {
+      if (reason === 'poll') polled = true;
+    });
+    try {
+      await catalog.ensureVerified(createCanonicalToolId('demo', 'echo'), new AbortController().signal);
+      const pgid = manager.connection('demo')?.pgid;
+      if (pgid === null || pgid === undefined) throw new Error('missing upstream process group');
+      await catalog.refreshServer('demo');
+      await waitUntil(() => manager.status('demo')?.state === 'idle' && !groupAlive(pgid));
+      expect(checks).toBe(2);
+    } finally {
+      unsubscribe();
+      catalog.dispose();
+      await manager.closeAll();
     }
   });
 

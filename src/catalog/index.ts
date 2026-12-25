@@ -166,6 +166,7 @@ interface WaitableAttempt {
 
 interface SharedAttempt extends WaitableAttempt {
   readonly controller: AbortController;
+  backgroundRefreshRequested: boolean;
 }
 
 interface PendingRefresh extends WaitableAttempt {
@@ -384,16 +385,26 @@ export class WicketCatalog implements Catalog {
     this.visibleFingerprint = this.computeVisibleFingerprint();
 
     if (this.upstream?.onToolsChanged !== undefined) {
-      this.unsubscribeUpstream = this.upstream.onToolsChanged((serverId) => {
-        if (!this.servers.has(serverId)) return;
-        void this.refreshServer(serverId).catch((error: unknown) => {
-          this.logger?.log('warn', 'catalog refresh after tool-list change failed', {
-            server: serverId,
-            code: error instanceof WicketError ? error.code : 'UNKNOWN',
-          });
-        });
-      });
+      this.unsubscribeUpstream = this.upstream.onToolsChanged((serverId) => this.refreshInBackground(serverId));
     }
+  }
+
+  private refreshInBackground(serverId: string): void {
+    if (this.discovery.signal.aborted || !this.servers.has(serverId)) return;
+    const active = this.inFlightAttempts.get(serverId);
+    if (active !== undefined) {
+      // Coalesce change notifications without counting them as waiting callers.
+      active.backgroundRefreshRequested = true;
+      return;
+    }
+    const status = this.upstream?.status?.(serverId);
+    if (status?.idleShutdownPending || status?.state === 'idle') return;
+    void this.refreshServer(serverId).catch((error: unknown) => {
+      this.logger?.log('warn', 'catalog refresh after tool-list change failed', {
+        server: serverId,
+        code: error instanceof WicketError ? error.code : 'UNKNOWN',
+      });
+    });
   }
 
   /** Stops discovery and unsubscribes from upstream listeners. */
@@ -1022,7 +1033,7 @@ export class WicketCatalog implements Catalog {
 
     const active = this.inFlightAttempts.get(serverId);
     if (active !== undefined) {
-      if (queueFollowUp) {
+      if (queueFollowUp || active.backgroundRefreshRequested) {
         return waitForAttemptWithSignal(this.getOrCreatePendingRefresh(serverId), signal);
       }
       const pending = this.pendingRefreshes.get(serverId);
@@ -1078,7 +1089,7 @@ export class WicketCatalog implements Catalog {
           this.inFlightAttempts.delete(serverId);
         }
         if (!controller.signal.aborted) {
-          this.drainPendingRefresh(serverId);
+          this.drainPendingRefresh(serverId, attemptRef.current?.backgroundRefreshRequested ?? false);
         }
       }
     })();
@@ -1089,13 +1100,14 @@ export class WicketCatalog implements Catalog {
     const attempt: SharedAttempt = {
       promise,
       controller,
+      backgroundRefreshRequested: false,
       waiters: 0,
       onAllWaitersAborted: () => {
         if (this.inFlightAttempts.get(serverId) === attempt) {
           this.inFlightAttempts.delete(serverId);
         }
         controller.abort();
-        this.drainPendingRefresh(serverId);
+        this.drainPendingRefresh(serverId, attempt.backgroundRefreshRequested);
       },
     };
     attemptRef.current = attempt;
@@ -1146,10 +1158,14 @@ export class WicketCatalog implements Catalog {
     return pending;
   }
 
-  private drainPendingRefresh(serverId: string): void {
+  private drainPendingRefresh(serverId: string, backgroundRefreshRequested: boolean): void {
     if (this.inFlightAttempts.has(serverId)) return;
     const pending = this.pendingRefreshes.get(serverId);
-    if (pending === undefined) return;
+    if (pending === undefined) {
+      // Recheck idleness now, before the next queued poll can start verification.
+      if (backgroundRefreshRequested) this.refreshInBackground(serverId);
+      return;
+    }
     this.pendingRefreshes.delete(serverId);
     if (pending.cancelled || pending.waiters === 0 || pending.controller.signal.aborted) {
       return;

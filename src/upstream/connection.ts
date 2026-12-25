@@ -93,6 +93,8 @@ export interface UpstreamStatus {
   readonly reason?: UpstreamFailureReason;
   /** Remaining backoff or circuit cooldown. Absent for permanent authentication failures. */
   readonly retryAfterMs?: number;
+  /** A background refresh must not postpone the expired idle deadline. */
+  readonly idleShutdownPending?: boolean;
   readonly capabilities?: OfferedCapabilities;
   readonly droppedNonJsonLines: number;
 }
@@ -338,6 +340,7 @@ export class UpstreamConnection {
       staleLegacyVerdict: this._staleLegacyVerdict,
       ...(this._reason !== undefined ? { reason: this._reason } : {}),
       ...(retryAt !== undefined ? { retryAfterMs: Math.max(0, retryAt - this.now()) } : {}),
+      ...(this.idleShutdownPending ? { idleShutdownPending: true } : {}),
       ...(this._capabilities !== undefined ? { capabilities: this._capabilities } : {}),
       droppedNonJsonLines: dropped,
     };
@@ -1118,18 +1121,31 @@ export class UpstreamConnection {
     this.backoffUntil = now + delayMs;
   }
 
-  private resumeIdleShutdown(): void {
-    if (!this.idleExpiredDuringRefresh || this.callsWaitingForRefresh > 0 || this._state !== 'ready') return;
-    // Preserve the elapsed deadline. A valid call clears the timer synchronously
-    // before sending. Stale pins and cancellations leave the idle check armed.
-    this.scheduleIdleTimer(0);
+  private get idleShutdownPending(): boolean {
+    return (
+      this.idleExpiredDuringRefresh &&
+      this._state === 'ready' &&
+      this.callsWaitingForRefresh === 0 &&
+      this.inFlightCalls === 0
+    );
   }
 
-  private scheduleIdleTimer(delayMs?: number): void {
+  private resumeIdleShutdown(): void {
+    if (!this.idleShutdownPending || this.idleTimer !== undefined) return;
+    // Keep the expired flag visible to queued polls until a real call clears
+    // it or the idle check runs after the waiting calls resume.
+    this.armIdleTimer(0);
+  }
+
+  private scheduleIdleTimer(): void {
     if (this._state !== 'ready' && this._state !== 'verifying') return;
     this.clearIdleTimer();
     const idleTimeoutMs = this.options.config.idleTimeoutMs;
     if (idleTimeoutMs === null || idleTimeoutMs <= 0) return;
+    this.armIdleTimer(idleTimeoutMs);
+  }
+
+  private armIdleTimer(delayMs: number): void {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       if (this.inFlightCalls > 0) return;
@@ -1138,7 +1154,7 @@ export class UpstreamConnection {
         return;
       }
       void this.shutdownForIdle();
-    }, delayMs ?? idleTimeoutMs);
+    }, delayMs);
     this.idleTimer.unref();
   }
 
