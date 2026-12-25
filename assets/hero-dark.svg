@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="mcp-wicket: Unit-tested argument-level permissions and context-budget proxy for MCP tools">
+  <defs>
+    
+    <pattern id="mw-grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#18212C" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="mw-accent-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+    <linearGradient id="mw-fade-dark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0B0F14" stop-opacity="0.2"/>
+      <stop offset="55%" stop-color="#0B0F14" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#0B0F14" stop-opacity="1"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="379" rx="16" fill="#0B0F14" stroke="#243040"/>
+  <rect x="1" y="1" width="1198" height="378" rx="15" fill="url(#mw-grid-dark)" opacity="0.65"/>
+  <rect x="1" y="1" width="1198" height="378" rx="15" fill="url(#mw-fade-dark)"/>
+  <rect x="44" y="1" width="160" height="3" rx="1.5" fill="url(#mw-accent-dark)"/>
+
+  <g transform="translate(48, 56)">
+    <rect x="0" y="0" width="60" height="60" rx="14" fill="#141B24" stroke="#115E59" stroke-width="1.5"/>
+    <rect x="14" y="14" width="32" height="5" rx="2.5" fill="#14B8A6"/>
+    <rect x="16" y="22" width="5" height="24" rx="2.5" fill="#F1F5F9"/>
+    <rect x="27.5" y="22" width="5" height="10" rx="2.5" fill="#14B8A6"/>
+    <rect x="39" y="22" width="5" height="24" rx="2.5" fill="#F1F5F9"/>
+    <circle cx="30" cy="40" r="4.5" fill="#14B8A6"/>
+
+    <text x="78" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="800" letter-spacing="-1.2" fill="#F1F5F9">mcp-wicket</text>
+    <rect x="318" y="15" width="54" height="24" rx="12" fill="#092422" stroke="#115E59" stroke-width="1"/>
+    <text x="345" y="31" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#14B8A6">v0.1</text>
+
+    <text x="0" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" letter-spacing="-0.3" fill="#F1F5F9">Unit-tested permissions for your</text>
+    <text x="0" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="600" letter-spacing="-0.3" fill="#F1F5F9">MCP tools.</text>
+
+    <text x="0" y="166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" fill="#94A3B8">Local proxy that checks every tool-call argument against YAML</text>
+    <text x="0" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" fill="#94A3B8">policy, blocks rug-pulls via RFC 8785 hashes, and scrubs secrets.</text>
+
+    <g transform="translate(0, 218)">
+      <rect x="0" y="0" width="154" height="30" rx="8" fill="#151E29" stroke="#263344"/>
+      <circle cx="15" cy="15" r="4" fill="#14B8A6"/>
+      <text x="27" y="19.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#F1F5F9">SQL / Path / URL</text>
+
+      <rect x="164" y="0" width="156" height="30" rx="8" fill="#151E29" stroke="#263344"/>
+      <circle cx="179" cy="15" r="4" fill="#F59E0B"/>
+      <text x="191" y="19.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#F1F5F9">RFC 8785 Pinning</text>
+
+      <rect x="330" y="0" width="148" height="30" rx="8" fill="#151E29" stroke="#263344"/>
+      <circle cx="345" cy="15" r="4" fill="#60A5FA"/>
+      <text x="357" y="19.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#F1F5F9">Offline CI Tests</text>
+    </g>
+
+    <text x="0" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#64748B">Node &gt;=22.12  |  No account  |  No model calls  |  MIT</text>
+  </g>
+
+  <g transform="translate(614, 42)">
+    <rect x="0" y="0" width="538" height="296" rx="12" fill="#141B24" stroke="#243040" stroke-width="1.2"/>
+    <rect x="0" y="0" width="538" height="38" rx="12" fill="#0E141B"/>
+    <rect x="0" y="26" width="538" height="12" fill="#0E141B"/>
+    <line x1="0" y1="38" x2="538" y2="38" stroke="#1B2430" stroke-width="1"/>
+    <circle cx="18" cy="19" r="5" fill="#243040"/>
+    <circle cx="34" cy="19" r="5" fill="#243040"/>
+    <circle cx="50" cy="19" r="5" fill="#243040"/>
+    <text x="72" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#94A3B8">wicket.yaml  -&gt;  call pipeline</text>
+    <rect x="424" y="9" width="98" height="20" rx="10" fill="#092422" stroke="#115E59"/>
+    <text x="473" y="23" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#14B8A6">LOCK VERIFIED</text>
+
+    <rect x="18" y="54" width="502" height="66" rx="9" fill="#0E141B" stroke="#115E59"/>
+    <rect x="30" y="66" width="66" height="22" rx="6" fill="#092422" stroke="#115E59"/>
+    <text x="63" y="81" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#14B8A6">ALLOW</text>
+    <text x="108" y="81" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#F1F5F9">warehouse.query</text>
+    <text x="506" y="81" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#14B8A6">postgres read_only</text>
+    <text x="30" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">sql: &quot;SELECT id, total FROM orders LIMIT 50&quot;</text>
+
+    <rect x="18" y="132" width="502" height="66" rx="9" fill="#0E141B" stroke="#6F1D32"/>
+    <rect x="30" y="144" width="66" height="22" rx="6" fill="#2B1018" stroke="#6F1D32"/>
+    <text x="63" y="159" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#F43F5E">DENY</text>
+    <text x="108" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#F1F5F9">warehouse.query</text>
+    <text x="506" y="159" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#F43F5E">0 upstream calls</text>
+    <text x="30" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">sql: &quot;DELETE FROM orders WHERE id = 42&quot;  (write blocked)</text>
+
+    <rect x="18" y="210" width="502" height="66" rx="9" fill="#0E141B" stroke="#6B460B"/>
+    <rect x="30" y="222" width="66" height="22" rx="6" fill="#2A1F0B" stroke="#6B460B"/>
+    <text x="63" y="237" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#F59E0B">CONFIRM</text>
+    <text x="108" y="237" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#F1F5F9">github.create_pull_request</text>
+    <text x="506" y="237" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#F59E0B">elicitation</text>
+    <text x="30" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">repo: &quot;org/app&quot;  (denied automatically in --headless)</text>
+  </g>
+</svg>

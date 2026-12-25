@@ -5,3 +5,4 @@ package-lock.json
 *.tgz
 # The design spec predates the formatter and is reviewed as written.
 docs/design.md
+assets/*.svg
