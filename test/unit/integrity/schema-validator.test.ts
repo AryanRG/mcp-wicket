@@ -219,6 +219,45 @@ describe('SchemaValidator (Ajv 2020-12 + RE2JS)', () => {
     expect(validator.validateOutput(unloaded, {})).toBe(false);
   });
 
+  it('handles Draft-07 dependencies with a property named "pattern" and schema-valued dependencies', () => {
+    const propDepSchema: JsonObject = {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        pattern: { type: 'string' },
+        flags: { type: 'string' },
+      },
+      dependencies: {
+        pattern: ['flags'],
+      },
+    };
+    expect(requiresStrictTopLevelKeys(propDepSchema)).toBe(false);
+    expect(validator.check(propDepSchema)).toEqual({ ok: true });
+    const propDepTool = makeTool(propDepSchema);
+    expect(validator.validateInput(propDepTool, { pattern: 'abc', flags: 'i' })).toEqual({ ok: true });
+
+    const schemaDepSchema: JsonObject = {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        pattern: { type: 'string' },
+      },
+      dependencies: {
+        pattern: {
+          type: 'object',
+          properties: {
+            flags: { type: 'string', pattern: '^[a-z]+$' },
+          },
+          required: ['flags'],
+        },
+      },
+    };
+    expect(requiresStrictTopLevelKeys(schemaDepSchema)).toBe(false);
+    expect(validator.check(schemaDepSchema)).toEqual({ ok: true });
+    const schemaDepTool = makeTool(schemaDepSchema);
+    expect(validator.validateInput(schemaDepTool, { pattern: 'abc', flags: 'im' })).toEqual({ ok: true });
+  });
+
   it('exports createRe2Ajv usable directly for downstream output validators', () => {
     const ajv = createRe2Ajv();
     const fn = ajv.compile({ type: 'object', properties: { s: { type: 'string', pattern: '^ok$' } } });

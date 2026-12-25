@@ -46,6 +46,7 @@ const PERMITTED_X_MCP_HEADER_TYPES = new Set<'string' | 'integer' | 'boolean'>([
  */
 const NON_REACHABLE_SUBSCHEMA_KEYWORDS = [
   'items',
+  'additionalItems',
   'prefixItems',
   'contains',
   'additionalProperties',
@@ -54,6 +55,7 @@ const NON_REACHABLE_SUBSCHEMA_KEYWORDS = [
   'propertyNames',
   'patternProperties',
   'dependentSchemas',
+  'dependencies',
   'oneOf',
   'anyOf',
   'allOf',
@@ -68,6 +70,7 @@ const NON_REACHABLE_SUBSCHEMA_KEYWORDS = [
 const OBJECT_VALUED_SUBSCHEMA_KEYWORDS = new Set<string>([
   'patternProperties',
   'dependentSchemas',
+  'dependencies',
   '$defs',
   'definitions',
 ]);
@@ -327,8 +330,9 @@ export function scanXMcpHeaders(inputSchema: JsonObject): XMcpHeaderScanResult {
 
     const properties = node.properties;
     if (isPlainRecord(properties)) {
+      const childReachable = reachable && (node.type === undefined || node.type === 'object');
       for (const key of Object.keys(properties).sort(compareUtf16)) {
-        visit(properties[key], [...path, key], reachable, depth + 1);
+        visit(properties[key], [...path, key], childReachable, depth + 1);
       }
     }
 
@@ -751,6 +755,15 @@ export function diffServer(
         tool: tool.name,
         kind: 'changed',
         display: `~ ${safeServer}.${safeTool} (changed: ${fields.join(', ')}${headerDelta})`,
+        warnings,
+      });
+    } else if (duplicateNames.has(tool.name)) {
+      const warnings = [...duplicateWarning, ...collectToolWarnings(tool, headerScan, [])];
+      changes.push({
+        server: serverId,
+        tool: tool.name,
+        kind: 'changed',
+        display: `~ ${safeServer}.${safeTool} (duplicate tool name returned by server)`,
         warnings,
       });
     }

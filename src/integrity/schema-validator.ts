@@ -46,7 +46,14 @@ const SUPPORTED_META_SCHEMAS = new Set([
 ]);
 
 /** Keywords whose values are maps of `<name>: <subschema>` rather than direct subschemas. */
-const SCHEMA_MAP_KEYWORDS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const SCHEMA_MAP_KEYWORDS = new Set([
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  'dependencies',
+]);
 
 /** Keywords whose values are JSON data literals rather than subschemas. */
 const DATA_KEYWORDS = new Set(['const', 'enum', 'default', 'examples', 'required', 'dependentRequired']);
@@ -66,6 +73,7 @@ const STRICT_OPT_OUT_KEYWORDS = [
   '$ref',
   '$dynamicRef',
   'dependentSchemas',
+  'dependencies',
 ] as const;
 
 const require = createRequire(import.meta.url);
@@ -261,18 +269,11 @@ function checkRawSchemaStructure(schema: unknown, limits: PreCheckLimits): Check
 
 type NodeRole = 'schema' | 'schema-map' | 'data';
 
-/**
- * Counts expanded nodes after resolving local JSON Pointer `$ref`s (up to `maxExpandedNodes`),
- * rejects remote/anchor/dynamic refs, subschema `$id`s, and pre-validates every `pattern`
- * and `patternProperties` regex via RE2JS.
- *
- * Cycles on the active DFS path are counted once and not expanded (Ajv compiles recursive
- * refs as function calls). Non-cyclic DAGs ("billion laughs") are expanded fully and caught.
- */
-export function inspectSchemaExpansion(
-  root: JsonObject,
-  maxExpandedNodes = MAX_EXPANDED_SCHEMA_NODES,
-): { readonly ok: true; readonly nodes: number } | { readonly ok: false; readonly reason: string } {
+type InternalExpansionResult =
+  | { readonly ok: true; readonly nodes: number; readonly usesUniqueItems: boolean }
+  | { readonly ok: false; readonly reason: string };
+
+function inspectSchemaExpansionInternal(root: JsonObject, maxExpandedNodes: number): InternalExpansionResult {
   type Frame =
     | { readonly kind: 'enter'; readonly value: unknown; readonly role: NodeRole; readonly isRoot: boolean }
     | { readonly kind: 'exit'; readonly ref: string };
@@ -280,6 +281,7 @@ export function inspectSchemaExpansion(
   const stack: Frame[] = [{ kind: 'enter', value: root, role: 'schema', isRoot: true }];
   const activeRefs = new Set<string>();
   let nodes = 0;
+  let usesUniqueItems = false;
 
   while (stack.length > 0) {
     const frame = stack.pop();
@@ -329,6 +331,9 @@ export function inspectSchemaExpansion(
 
     // frame.role === 'schema'
     for (const [key, child] of Object.entries(value)) {
+      if (key === 'uniqueItems' && child === true) {
+        usesUniqueItems = true;
+      }
       if (key === '$dynamicRef' || key === '$dynamicAnchor' || key === '$anchor') {
         return { ok: false, reason: `unsupported schema keyword "${key}"` };
       }
@@ -394,7 +399,23 @@ export function inspectSchemaExpansion(
     }
   }
 
-  return { ok: true, nodes };
+  return { ok: true, nodes, usesUniqueItems };
+}
+
+/**
+ * Counts expanded nodes after resolving local JSON Pointer `$ref`s (up to `maxExpandedNodes`),
+ * rejects remote/anchor/dynamic refs, subschema `$id`s, and pre-validates every `pattern`
+ * and `patternProperties` regex via RE2JS.
+ *
+ * Cycles on the active DFS path are counted once and not expanded (Ajv compiles recursive
+ * refs as function calls). Non-cyclic DAGs ("billion laughs") are expanded fully and caught.
+ */
+export function inspectSchemaExpansion(
+  root: JsonObject,
+  maxExpandedNodes = MAX_EXPANDED_SCHEMA_NODES,
+): { readonly ok: true; readonly nodes: number } | { readonly ok: false; readonly reason: string } {
+  const result = inspectSchemaExpansionInternal(root, maxExpandedNodes);
+  return result.ok ? { ok: true, nodes: result.nodes } : result;
 }
 
 /**
@@ -410,14 +431,17 @@ export function requiresStrictTopLevelKeys(schema: JsonObject): boolean {
   return true;
 }
 
+interface ValueLimits {
+  readonly maxArrayItems: number;
+  readonly maxObjectKeys?: number;
+  readonly maxDepth: number;
+}
+
 /**
- * Checks argument structural limits before invoking Ajv to prevent quadratic `uniqueItems`
- * and deep-nesting attacks.
+ * Checks JSON value structural limits before invoking Ajv to prevent quadratic `uniqueItems`
+ * and deep-nesting attacks on untrusted inputs and structured outputs.
  */
-function checkArgumentLimits(
-  value: unknown,
-  limits: { readonly maxArrayItems: number; readonly maxObjectKeys: number; readonly maxArgumentDepth: number },
-): string | undefined {
+function checkValueLimits(value: unknown, limits: ValueLimits): string | undefined {
   type Frame = { readonly value: unknown; readonly depth: number };
   const stack: Frame[] = [{ value, depth: 0 }];
 
@@ -426,8 +450,8 @@ function checkArgumentLimits(
     if (frame === undefined) break;
     const current = frame.value;
     if (current === null || typeof current !== 'object') continue;
-    if (frame.depth >= limits.maxArgumentDepth) {
-      return `arguments exceed maximum nesting depth of ${String(limits.maxArgumentDepth)}`;
+    if (frame.depth >= limits.maxDepth) {
+      return `arguments exceed maximum nesting depth of ${String(limits.maxDepth)}`;
     }
     if (Array.isArray(current)) {
       if (current.length > limits.maxArrayItems) {
@@ -442,7 +466,7 @@ function checkArgumentLimits(
       return 'arguments must contain plain JSON values only';
     }
     const keys = Object.keys(current);
-    if (keys.length > limits.maxObjectKeys) {
+    if (limits.maxObjectKeys !== undefined && keys.length > limits.maxObjectKeys) {
       return `object exceeds maximum of ${String(limits.maxObjectKeys)} keys`;
     }
     for (const key of keys) {
@@ -453,6 +477,14 @@ function checkArgumentLimits(
     }
   }
   return undefined;
+}
+
+function isRegisteredSchema(ajv: Ajv2020, id: string): boolean {
+  try {
+    return ajv.getSchema(id) !== undefined;
+  } catch {
+    return true;
+  }
 }
 
 /** Formats an Ajv error concisely without ever including raw argument values. */
@@ -469,6 +501,7 @@ interface CompiledSchemaEntry {
   readonly validate: ValidateFunction;
   readonly strictTopLevel: boolean;
   readonly allowedTopLevelKeys: ReadonlySet<string> | undefined;
+  readonly usesUniqueItems: boolean;
 }
 
 type CacheEntry = CompiledSchemaEntry | { readonly ok: false; readonly reason: string };
@@ -485,7 +518,7 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
   const argLimits = {
     maxArrayItems: options.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS,
     maxObjectKeys: options.maxObjectKeys ?? DEFAULT_MAX_OBJECT_KEYS,
-    maxArgumentDepth: options.maxArgumentDepth ?? DEFAULT_MAX_ARGUMENT_DEPTH,
+    maxDepth: options.maxArgumentDepth ?? DEFAULT_MAX_ARGUMENT_DEPTH,
   };
 
   const ajv = createRe2Ajv();
@@ -496,7 +529,7 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
     const rawCheck = checkRawSchemaStructure(schema, preLimits);
     if (!rawCheck.ok) return rawCheck;
 
-    const expansion = inspectSchemaExpansion(schema, preLimits.maxExpandedNodes);
+    const expansion = inspectSchemaExpansionInternal(schema, preLimits.maxExpandedNodes);
     if (!expansion.ok) return expansion;
 
     if (checkXMcpHeader) {
@@ -506,7 +539,22 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
       }
     }
 
+    if (Object.hasOwn(schema, '$id') && typeof schema.$id !== 'string') {
+      return { ok: false, reason: 'invalid or reserved root $id' };
+    }
     const topId = typeof schema.$id === 'string' ? schema.$id : undefined;
+    if (topId !== undefined) {
+      const baseId = topId.split('#')[0] ?? '';
+      if (
+        topId.length === 0 ||
+        baseId.length === 0 ||
+        isRegisteredSchema(ajv, topId) ||
+        isRegisteredSchema(ajv, baseId)
+      ) {
+        return { ok: false, reason: 'invalid or reserved root $id' };
+      }
+    }
+
     let validate: ValidateFunction;
     try {
       validate = ajv.compile(schema);
@@ -520,18 +568,24 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
       return { ok: false, reason };
     } finally {
       // Remove schema from Ajv's registry so schemas from different tools never share or collide on $id.
+      // Safe because empty and already-registered $ids were rejected before entering try.
       if (topId !== undefined) {
         ajv.removeSchema(topId);
-      } else {
-        ajv.removeSchema(schema);
       }
+      ajv.removeSchema(schema);
     }
 
     const strictTopLevel = checkXMcpHeader && requiresStrictTopLevelKeys(schema);
     const allowedTopLevelKeys =
       strictTopLevel && isPlainRecord(schema.properties) ? new Set(Object.keys(schema.properties)) : undefined;
 
-    return { ok: true, validate, strictTopLevel, allowedTopLevelKeys };
+    return {
+      ok: true,
+      validate,
+      strictTopLevel,
+      allowedTopLevelKeys,
+      usesUniqueItems: expansion.usesUniqueItems,
+    };
   }
 
   function getOrCompile(schema: JsonObject, checkXMcpHeader: boolean): CacheEntry {
@@ -567,7 +621,7 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
         return { ok: false, message: 'arguments must be a JSON object' };
       }
 
-      const limitError = checkArgumentLimits(args, argLimits);
+      const limitError = checkValueLimits(args, argLimits);
       if (limitError !== undefined) {
         return { ok: false, message: limitError };
       }
@@ -604,6 +658,14 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
       }
       const compiled = getOrCompile(outputSchema, false);
       if (!compiled.ok) {
+        return false;
+      }
+      const outputLimits: ValueLimits = {
+        maxArrayItems: argLimits.maxArrayItems,
+        ...(compiled.usesUniqueItems ? { maxObjectKeys: argLimits.maxObjectKeys } : {}),
+        maxDepth: argLimits.maxDepth,
+      };
+      if (checkValueLimits(value, outputLimits) !== undefined) {
         return false;
       }
       try {

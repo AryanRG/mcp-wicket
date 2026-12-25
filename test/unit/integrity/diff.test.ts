@@ -124,6 +124,69 @@ describe('scanXMcpHeaders', () => {
         },
       }).valid,
     ).toBe(false);
+    // Unreachable under Draft-07 dependencies and additionalItems
+    expect(
+      scanXMcpHeaders({
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: { a: { type: 'string' } },
+        dependencies: {
+          a: { type: 'object', properties: { b: { type: 'string', 'x-mcp-header': 'DepHeader' } } },
+        },
+      }).valid,
+    ).toBe(false);
+    expect(
+      scanXMcpHeaders({
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: {
+          tuple: {
+            type: 'array',
+            items: [{ type: 'string' }],
+            additionalItems: { type: 'string', 'x-mcp-header': 'ExtraItemHeader' },
+          },
+        },
+      }).valid,
+    ).toBe(false);
+    // Unreachable under properties of an explicit non-object parent type
+    expect(
+      scanXMcpHeaders({
+        type: 'object',
+        properties: {
+          notAnObject: {
+            type: 'string',
+            properties: { inner: { type: 'string', 'x-mcp-header': 'HiddenHeader' } },
+          },
+        },
+      }).valid,
+    ).toBe(false);
+    expect(
+      scanXMcpHeaders({
+        type: 'object',
+        properties: {
+          unionParent: {
+            type: ['object', 'null'],
+            properties: { inner: { type: 'string', 'x-mcp-header': 'UnionHeader' } },
+          },
+        },
+      }).valid,
+    ).toBe(false);
+  });
+
+  it('allows valid reachable x-mcp-header alongside Draft-07 property-array dependencies and omitted parent type', () => {
+    const result = scanXMcpHeaders({
+      properties: {
+        region: { type: 'string', 'x-mcp-header': 'Region' },
+        zone: { type: 'string' },
+      },
+      dependencies: {
+        region: ['zone'],
+      },
+    });
+    expect(result.valid).toBe(true);
+    expect(result.declarations).toEqual([
+      { path: 'region', headerName: 'Region', httpHeader: 'Mcp-Param-Region', type: 'string' },
+    ]);
   });
 });
 
@@ -305,5 +368,18 @@ describe('diffToolDefinitions and diffLockfile', () => {
     expect(result.changes).toHaveLength(1);
     expect(result.changes[0]?.kind).toBe('changed');
     expect(result.changes[0]?.display).toContain('title/outputSchema/annotations');
+  });
+
+  it('emits a changed warning entry when a server returns duplicate tool names even if the first entry matches the pin', () => {
+    const config = stdioServer('srv');
+    const pinnedLive: LiveServer = { config, tools: [baseTool] };
+    const pins = createPinStore(new Map([['srv', buildPinnedServer(pinnedLive, hasher)]]));
+
+    const shadowed: ToolDefinition = { ...baseTool, description: 'Shadowed rug-pull description' };
+    const result = diffServer('srv', pins.server('srv'), { config, tools: [baseTool, shadowed] }, { hasher });
+    expect(result.changes).toHaveLength(1);
+    expect(result.changes[0]?.kind).toBe('changed');
+    expect(result.changes[0]?.tool).toBe('fetch');
+    expect(result.changes[0]?.warnings.some((w) => w.includes('duplicate tool name "fetch"'))).toBe(true);
   });
 });

@@ -297,5 +297,52 @@ describe('lockfile parsing, formatting, atomic IO, and verification', () => {
     // Unknown server or tool fails closed.
     expect(verifyLockfileTool(pins, 'other', QUERY_TOOL, hasher).ok).toBe(false);
     expect(verifyLockfileTool(pins, 'warehouse', PING_TOOL, hasher).ok).toBe(false);
+
+    // A throwing custom DefinitionHasher.text must never cause verifyToolPin to throw.
+    const throwingTextHasher = {
+      definition: (d: ToolDefinition) => hasher.definition(d),
+      launch: (cfg: Parameters<typeof hasher.launch>[0]) => hasher.launch(cfg),
+      text: () => {
+        throw new Error('custom text hasher failed');
+      },
+    };
+    const throwingResult = verifyToolPin(pinnedTool, QUERY_TOOL, throwingTextHasher);
+    expect(throwingResult.ok).toBe(false);
+  });
+
+  it('preserves strict UTF-16 key ordering for numeric tool names and resists __proto__ in formatLockfile', () => {
+    const numericTools: ToolDefinition[] = [
+      { name: '2', inputSchema: { type: 'object', properties: {} } },
+      { name: '10', inputSchema: { type: 'object', properties: {} } },
+      { name: '1', inputSchema: { type: 'object', properties: {} } },
+      { name: 'alpha', inputSchema: { type: 'object', properties: {} } },
+    ];
+    const pinnedServer = buildPinnedServer({ config: stdioServer('num'), tools: numericTools }, hasher);
+    const formatted = formatLockfile(new Map([['num', pinnedServer]]));
+
+    const idx1 = formatted.indexOf('"1":');
+    const idx10 = formatted.indexOf('"10":');
+    const idx2 = formatted.indexOf('"2":');
+    const idxAlpha = formatted.indexOf('"alpha":');
+    expect(idx1).toBeGreaterThan(-1);
+    expect(idx1).toBeLessThan(idx10);
+    expect(idx10).toBeLessThan(idx2);
+    expect(idx2).toBeLessThan(idxAlpha);
+
+    // Round-tripping through parseLockfileJson preserves identical UTF-16 ordering.
+    const reparsed = parseLockfileJson(formatted);
+    expect(formatLockfile(reparsed)).toBe(formatted);
+
+    // Non-numeric formatting matches JSON.stringify(..., null, 2) + '\n' exactly.
+    const alphaServer = buildPinnedServer({ config: stdioServer('alpha'), tools: [QUERY_TOOL, PING_TOOL] }, hasher);
+    const alphaFormatted = formatLockfile(new Map([['alpha', alphaServer]]));
+    expect(alphaFormatted).toBe(`${JSON.stringify(JSON.parse(alphaFormatted), null, 2)}\n`);
+
+    // Prototype keys never mutate Object.prototype during formatting.
+    const protoTools = new Map([['__proto__', buildPinnedTool(PING_TOOL, hasher)]]);
+    const protoServer = Object.freeze({ launch: hasher.text('launch'), tools: protoTools });
+    const protoFormatted = formatLockfile(new Map([['__proto__', protoServer]]));
+    expect(protoFormatted).toContain('"__proto__":');
+    expect(({} as Record<string, unknown>)['tools']).toBeUndefined();
   });
 });

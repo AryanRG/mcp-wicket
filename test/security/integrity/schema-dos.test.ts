@@ -218,4 +218,128 @@ describe('security: schema DoS, ReDoS, remote $ref, and quarantine enforcement',
       expect(validator.validateInput(makeTool(schema), {}).ok).toBe(false);
     }
   });
+
+  it('rejects reserved meta-schema and empty root $ids without evicting built-in meta-schemas', () => {
+    const validator = createSchemaValidator();
+    const hostileSchemas: readonly JsonObject[] = [
+      { $id: 'https://json-schema.org/draft/2020-12/schema', type: 'object' },
+      { $id: 'https://json-schema.org/draft/2020-12/meta/core', type: 'object' },
+      { $id: 'http://json-schema.org/draft-07/schema#', type: 'object' },
+      { $id: 'http://json-schema.org/draft-07/schema', type: 'object' },
+      { $id: 'https://json-schema.org/draft/2020-12/schema#frag', type: 'object' },
+      { $id: '', type: 'object' },
+      { $id: '#', type: 'object' },
+    ];
+
+    for (const hostile of hostileSchemas) {
+      const checked = validator.check(hostile);
+      expect(checked.ok).toBe(false);
+      if (!checked.ok) {
+        expect(checked.reason).toContain('invalid or reserved root $id');
+      }
+      expect(validator.validateInput(makeTool(hostile), {}).ok).toBe(false);
+    }
+
+    // Built-in Draft 2020-12 and Draft-07 meta-schemas must still work on the same validator instance.
+    const normal2020: JsonObject = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: { name: { type: 'string' } },
+      required: ['name'],
+    };
+    const normalDraft7: JsonObject = {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: { count: { type: 'integer', minimum: 1 } },
+      required: ['count'],
+    };
+
+    expect(validator.check(normal2020)).toEqual({ ok: true });
+    expect(validator.validateInput(makeTool(normal2020), { name: 'ok' })).toEqual({ ok: true });
+    expect(validator.validateInput(makeTool(normal2020), { name: 123 }).ok).toBe(false);
+
+    expect(validator.check(normalDraft7)).toEqual({ ok: true });
+    expect(validator.validateInput(makeTool(normalDraft7), { count: 2 })).toEqual({ ok: true });
+    expect(validator.validateInput(makeTool(normalDraft7), { count: 0 }).ok).toBe(false);
+  });
+
+  it('blocks unreachable x-mcp-header and non-RE2 patterns inside Draft-07 dependencies and additionalItems', () => {
+    const validator = createSchemaValidator();
+    const hostileDraft7: readonly JsonObject[] = [
+      {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: { a: { type: 'string' } },
+        dependencies: {
+          a: {
+            type: 'object',
+            properties: { secret: { type: 'string', 'x-mcp-header': 'SneakyDep' } },
+          },
+        },
+      },
+      {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: {
+          tuple: {
+            type: 'array',
+            items: [{ type: 'string' }],
+            additionalItems: { type: 'string', 'x-mcp-header': 'SneakyItem' },
+          },
+        },
+      },
+      {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: { a: { type: 'string' } },
+        dependencies: {
+          a: {
+            type: 'object',
+            properties: { b: { type: 'string', pattern: '(a)\\1' } },
+          },
+        },
+      },
+    ];
+
+    for (const schema of hostileDraft7) {
+      expect(validator.check(schema).ok).toBe(false);
+      expect(validator.validateInput(makeTool(schema), { a: 'x' }).ok).toBe(false);
+    }
+  });
+
+  it('guards validateOutput against nesting-depth and uniqueItems array-item DoS', () => {
+    const validator = createSchemaValidator({ maxArrayItems: 50, maxObjectKeys: 20, maxArgumentDepth: 5 });
+    const def = {
+      name: 'output_tool',
+      inputSchema: { type: 'object', properties: {} },
+      outputSchema: {
+        type: 'object',
+        properties: {
+          items: { type: 'array', uniqueItems: true },
+          nested: { type: 'object' },
+        },
+      },
+    };
+    const tool: CatalogTool = {
+      id: 'srv.output_tool' as CanonicalToolId,
+      server: 'srv',
+      definition: def,
+      definitionHash: hasher.definition(def),
+      state: 'available',
+      allowUnknownArguments: false,
+    };
+
+    const okItems = Array.from({ length: 50 }, (_, i) => ({ id: i }));
+    expect(validator.validateOutput(tool, { items: okItems })).toBe(true);
+
+    const tooManyItems = Array.from({ length: 51 }, (_, i) => ({ id: i }));
+    expect(validator.validateOutput(tool, { items: tooManyItems })).toBe(false);
+
+    const tooManyKeys: Record<string, Json> = {};
+    for (let i = 0; i < 21; i += 1) tooManyKeys[`k${String(i)}`] = i;
+    expect(validator.validateOutput(tool, { items: [tooManyKeys] })).toBe(false);
+
+    const tooDeep: Json = { nested: { a: { b: { c: { d: { e: 1 } } } } } };
+    expect(validator.validateOutput(tool, tooDeep)).toBe(false);
+  });
 });

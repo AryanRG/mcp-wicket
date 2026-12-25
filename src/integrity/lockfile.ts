@@ -177,43 +177,51 @@ export function parseLockfileJson(raw: string): ReadonlyMap<string, PinnedServer
   return servers;
 }
 
+function formatJsonObject(entries: readonly (readonly [string, string])[], indentLevel: number): string {
+  if (entries.length === 0) return '{}';
+  const childIndent = '  '.repeat(indentLevel + 1);
+  const closeIndent = '  '.repeat(indentLevel);
+  const lines = entries.map(([key, formattedValue]) => `${childIndent}${JSON.stringify(key)}: ${formattedValue}`);
+  return `{\n${lines.join(',\n')}\n${closeIndent}}`;
+}
+
 /**
  * Formats a server pin map as deterministic, UTF-16 key-sorted `wicket.lock.json`
  * ending with a trailing newline (design 6.7).
+ * Serializes sorted key-value entries directly so numeric-string tool names (e.g. "10" vs "2")
+ * preserve strict UTF-16 order and prototype keys like "__proto__" can never mutate prototypes.
  */
 export function formatLockfile(servers: ReadonlyMap<string, PinnedServer>): string {
-  const sortedServers: Record<string, unknown> = {};
+  const serverEntries: [string, string][] = [];
   for (const serverId of [...servers.keys()].sort(compareUtf16)) {
     const server = servers.get(serverId);
     if (server === undefined) continue;
-    const sortedTools: Record<string, unknown> = {};
+    const toolEntries: [string, string][] = [];
     for (const toolName of [...server.tools.keys()].sort(compareUtf16)) {
       const tool = server.tools.get(toolName);
       if (tool === undefined) continue;
-      const toolObj: Record<string, string> = {
-        definition: tool.definition,
-      };
+      const toolFields: [string, string][] = [['definition', JSON.stringify(tool.definition)]];
       if (tool.description !== undefined) {
-        toolObj.description = tool.description;
+        toolFields.push(['description', JSON.stringify(tool.description)]);
       }
-      toolObj.inputSchema = tool.inputSchema;
-      sortedTools[toolName] = toolObj;
+      toolFields.push(['inputSchema', JSON.stringify(tool.inputSchema)]);
+      toolEntries.push([toolName, formatJsonObject(toolFields, 4)]);
     }
 
-    const serverObj: Record<string, unknown> = {};
+    const serverFields: [string, string][] = [];
     if (server.instructions !== undefined) {
-      serverObj.instructions = server.instructions;
+      serverFields.push(['instructions', JSON.stringify(server.instructions)]);
     }
-    serverObj.launch = server.launch;
-    serverObj.tools = sortedTools;
-    sortedServers[serverId] = serverObj;
+    serverFields.push(['launch', JSON.stringify(server.launch)]);
+    serverFields.push(['tools', formatJsonObject(toolEntries, 3)]);
+    serverEntries.push([serverId, formatJsonObject(serverFields, 2)]);
   }
 
-  const root = {
-    lockfileVersion: LOCKFILE_VERSION,
-    servers: sortedServers,
-  };
-  return `${JSON.stringify(root, null, 2)}\n`;
+  const rootEntries: [string, string][] = [
+    ['lockfileVersion', JSON.stringify(LOCKFILE_VERSION)],
+    ['servers', formatJsonObject(serverEntries, 1)],
+  ];
+  return `${formatJsonObject(rootEntries, 0)}\n`;
 }
 
 /** Builds a PinnedTool by hashing a ToolDefinition with RFC 8785 + SHA-256. */
@@ -254,9 +262,11 @@ export function verifyToolPin(
 ): PinVerificationResult {
   let definitionHash: string;
   let inputSchemaHash: string;
+  let descriptionHash: string | undefined;
   try {
     definitionHash = hasher.definition(def);
     inputSchemaHash = hashCanonicalJson(def.inputSchema);
+    descriptionHash = def.description !== undefined ? hasher.text(def.description) : undefined;
   } catch (error) {
     const detail = error instanceof CanonicalJsonError ? error.message : 'failed to hash tool definition';
     return { ok: false, reason: detail };
@@ -268,7 +278,6 @@ export function verifyToolPin(
   if (inputSchemaHash !== pinned.inputSchema) {
     return { ok: false, reason: 'tool inputSchema hash does not match lockfile' };
   }
-  const descriptionHash = def.description !== undefined ? hasher.text(def.description) : undefined;
   if (descriptionHash !== pinned.description) {
     return { ok: false, reason: 'tool description hash does not match lockfile' };
   }
