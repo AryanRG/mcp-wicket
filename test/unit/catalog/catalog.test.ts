@@ -938,6 +938,55 @@ describe('catalog/WicketCatalog', () => {
     }
   });
 
+  it('keeps a queued poll alive when its only foreground caller cancels during verification', async () => {
+    const server = makeStdioServer('github');
+    const upstream = new ControlledUpstream();
+    const catalog = new WicketCatalog({
+      servers: new Map([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore: FakePinStore.from(hasher, { github: { launch: hasher.launch(server), tools: [getIssueDef] } }),
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+    });
+    const caller = new AbortController();
+    const id = createCanonicalToolId('github', 'get_issue');
+    let releasePoll: () => void = () => undefined;
+    let pollAborted = false;
+    upstream.setRefreshHandler('github', async (signal) => {
+      if (upstream.refreshCalls.length === 1) return makeSnapshot('github', [getIssueDef]);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          pollAborted = true;
+        },
+        { once: true },
+      );
+      await new Promise<void>((resolve) => {
+        releasePoll = resolve;
+      });
+      return makeSnapshot('github', [{ ...getIssueDef, description: 'changed' }], 2);
+    });
+    try {
+      const initial = catalog.refreshServer('github');
+      upstream.emitToolsChanged('github', 'poll');
+      const joined = catalog.ensureVerified(id, caller.signal);
+      await initial;
+      expect(upstream.refreshCalls).toHaveLength(2);
+      caller.abort();
+      await expect(joined).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+      expect(pollAborted).toBe(false);
+      releasePoll();
+      await waitUntil(() => catalog.resolveCanonical(id)?.quarantineReason === 'changed');
+      expect(upstream.refreshCalls).toHaveLength(2);
+    } finally {
+      releasePoll();
+      catalog.dispose();
+    }
+  });
+
   it('coalesces mid-connect onToolsChanged and explicit refreshServer into one follow-up refresh', async () => {
     const server = makeStdioServer('github');
     const pinStore = FakePinStore.from(hasher, {

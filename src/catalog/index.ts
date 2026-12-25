@@ -389,7 +389,7 @@ export class WicketCatalog implements Catalog {
     }
   }
 
-  private refreshInBackground(serverId: string): void {
+  private refreshInBackground(serverId: string, pending?: PendingRefresh): void {
     if (this.discovery.signal.aborted || !this.servers.has(serverId)) return;
     const active = this.inFlightAttempts.get(serverId);
     if (active !== undefined) {
@@ -399,7 +399,13 @@ export class WicketCatalog implements Catalog {
     }
     const status = this.upstream?.status?.(serverId);
     if (status?.idleShutdownPending || status?.state === 'idle') return;
-    void this.refreshServer(serverId).catch((error: unknown) => {
+    // Give an admitted poll its own waiter, independent of the callers joining it.
+    const refresh =
+      pending === undefined
+        ? this.refreshServer(serverId, this.discovery.signal)
+        : waitForAttemptWithSignal(pending, this.discovery.signal);
+    void refresh.catch((error: unknown) => {
+      if (this.discovery.signal.aborted) return;
       this.logger?.log('warn', 'catalog refresh after tool-list change failed', {
         server: serverId,
         code: error instanceof WicketError ? error.code : 'UNKNOWN',
@@ -1161,11 +1167,9 @@ export class WicketCatalog implements Catalog {
   private drainPendingRefresh(serverId: string, backgroundRefreshRequested: boolean): void {
     if (this.inFlightAttempts.has(serverId)) return;
     const pending = this.pendingRefreshes.get(serverId);
-    if (pending === undefined) {
-      // Recheck idleness now, before the next queued poll can start verification.
-      if (backgroundRefreshRequested) this.refreshInBackground(serverId);
-      return;
-    }
+    // Recheck idleness before starting or joining the queued verification.
+    if (backgroundRefreshRequested) this.refreshInBackground(serverId, pending);
+    if (pending === undefined) return;
     this.pendingRefreshes.delete(serverId);
     if (pending.cancelled || pending.waiters === 0 || pending.controller.signal.aborted) {
       return;
