@@ -5,7 +5,7 @@
  * which arrives with `serve` in A4.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,11 +61,15 @@ beforeAll(() => {
   ensureBuilt();
 }, 120_000);
 
+const PACKAGE_VERSION = (
+  JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }
+).version;
+
 describe('built CLI', () => {
-  it('--version prints 0.0.0 and exits 0', async () => {
+  it('--version prints the package version and exits 0', async () => {
     const result = await runCli(['--version']);
     expect(result.code).toBe(0);
-    expect(result.stdout.toString('utf8').trim()).toBe('0.0.0');
+    expect(result.stdout.toString('utf8').trim()).toBe(PACKAGE_VERSION);
   });
 
   it('init without --from or --restore exits 2 with a helpful usage error on stderr', async () => {

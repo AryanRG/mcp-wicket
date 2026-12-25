@@ -1,10 +1,13 @@
 {
   "name": "mcp-wicket",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "Unit-tested permissions for MCP tools: a local proxy that checks tool-call arguments against a YAML policy.",
   "license": "MIT",
   "author": "Aryan Ganjoo",
+  "homepage": "https://github.com/AryanRG/mcp-wicket#readme",
+  "bugs": {
+    "url": "https://github.com/AryanRG/mcp-wicket/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/AryanRG/mcp-wicket.git"

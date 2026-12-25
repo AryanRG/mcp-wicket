@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 
 - **Policy engine and configuration (`wicket.yaml`):** strict YAML loader with line/column diagnostics, `${VAR}` and `${VAR:-default}` expansion, generated JSON Schema (`schema/wicket.schema.json`), order-independent rule precedence (`deny` > unsatisfied `require` > `confirm` > `allow` > `defaults.action`), scalar/glob/RE2 regex/range/max_length/exists operators, array wildcards (`[*]`) with `optional` and `allow_empty`, and NFKC case folding.
