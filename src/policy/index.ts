@@ -22,3 +22,18 @@ export {
   withinInputLimit,
 } from './safe-regex.js';
 export type { MatchResult, PolicyPattern, SearchPattern } from './safe-regex.js';
+export {
+  BUILTIN_PURE_FUNCTIONS,
+  createConditionValidators,
+  createFsPathValidator,
+  createSqlValidator,
+  createUrlValidator,
+  MAX_AST_DEPTH,
+  MAX_AST_NODES,
+  MAX_SYMLINK_HOPS,
+  validateFsPath,
+  validateSql,
+  validateSqlAst,
+  validateUrl,
+} from './validators/index.js';
+export type { ValidatorPorts } from './validators/index.js';
