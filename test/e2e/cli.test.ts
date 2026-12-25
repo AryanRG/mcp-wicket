@@ -12,7 +12,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import { ensureBuilt, runCli } from '../helpers/built-cli.ts';
 
-const STUBS = ['serve', 'init', 'lock', 'test', 'budget', 'audit'] as const;
+const STUBS = ['serve', 'lock', 'test', 'budget', 'audit'] as const;
 const BASIC_STDIO = fileURLToPath(new URL('../fixtures/servers/basic-stdio.ts', import.meta.url));
 
 beforeAll(() => {
@@ -30,6 +30,14 @@ describe('built CLI', () => {
     const result = await runCli([name]);
     expect(result.code).toBe(70);
     expect(result.stderr).toBe(`mcp-wicket ${name}: not implemented yet\n`);
+  });
+
+  it('init without --from or --restore exits 2 with a helpful usage error on stderr', async () => {
+    const result = await runCli(['init']);
+    expect(result.code).toBe(2);
+    expect(result.stdout.length).toBe(0);
+    expect(result.stderr).toContain('mcp-wicket init:');
+    expect(result.stderr).toContain('--from');
   });
 
   it('no command prints help to stderr and exits 2', async () => {
