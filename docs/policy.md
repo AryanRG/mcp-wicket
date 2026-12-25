@@ -335,7 +335,7 @@ Flags:
 - `--require-coverage` requires `--suite` and exits `1` if any rule has no matching case. With a usable lockfile, it also exits `1` if any tool selector matches no pinned tools. Without one, selector checks are skipped. A match on a `redact` rule covers its selector only. It does not test the resulting redaction.
 - `--require-schemas`: exit `1` if any case had its input schema check skipped because the local verified cache did not contain that tool's schema.
 - `--json`: emit machine-readable JSON with `schemaVersion: 1`.
-- `--tool <server.tool> --args '<json>'` (or `--args @call.json`) prints a single-call trace. A successful evaluation exits `0` for `allow`, `confirm`, or `deny`, unless `--require-schemas` fails because the schema check was skipped (exit `1`). Use `--json` and read `decision` to check the outcome.
+- `--tool <server.tool> --args '<json>'` (or `--args @call.json`) prints a single-call trace. A successful evaluation exits `0` for `allow`, `confirm`, or `deny`, unless `--require-schemas` fails because the schema check was skipped (exit `1`). Use `--json` and read `decision` to check the offline policy outcome (the live pipeline separately applies `secrets.input`).
 
 ### Virtual symlinks in `tests.yaml`
 
