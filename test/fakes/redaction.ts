@@ -1,5 +1,5 @@
 import type { ConfiguredValue } from '../../src/contracts/config.ts';
-import type { Redacted, RedactionCount, Redactor, RedactorFactory } from '../../src/contracts/ports.ts';
+import type { Redacted, RedactionCount, RedactOptions, Redactor, RedactorFactory } from '../../src/contracts/ports.ts';
 import type { CanonicalToolId, Json, JsonObject, ProgressUpdate, UpstreamResult } from '../../src/contracts/types.ts';
 
 const MARK = '[REDACTED:known-value]';
@@ -37,8 +37,8 @@ export class FakeRedactor implements Redactor {
     return value;
   }
 
-  private wrap<T>(value: T, n: number): Redacted<T> {
-    return { value, found: n > 0 ? [{ type: 'known-value', count: n }] : [], unscanned: false };
+  private wrap<T>(value: T, n: number, unscanned = false): Redacted<T> {
+    return { value, found: n > 0 ? [{ type: 'known-value', count: n }] : [], unscanned };
   }
 
   text(value: string): Redacted<string> {
@@ -53,15 +53,22 @@ export class FakeRedactor implements Redactor {
     return this.wrap(this.walk(value, counter) as JsonObject, counter.n);
   }
 
-  result(tool: CanonicalToolId, value: UpstreamResult): Redacted<UpstreamResult> {
+  result(tool: CanonicalToolId, value: UpstreamResult, options?: RedactOptions): Redacted<UpstreamResult> {
     this.calls.push({ method: 'result', tool });
+    const hasBinary = value.content.some((item) => item['type'] === 'image' || item['type'] === 'audio');
+    if (options?.customRulesOnly === true) {
+      return this.wrap(value, 0, hasBinary);
+    }
     const counter = { n: 0 };
     const redacted = this.walk(value as unknown as Json, counter) as unknown as UpstreamResult;
-    return this.wrap(redacted, counter.n);
+    return this.wrap(redacted, counter.n, hasBinary);
   }
 
-  progress(tool: CanonicalToolId, value: ProgressUpdate): Redacted<ProgressUpdate> {
+  progress(tool: CanonicalToolId, value: ProgressUpdate, options?: RedactOptions): Redacted<ProgressUpdate> {
     this.calls.push({ method: 'progress', tool });
+    if (options?.customRulesOnly === true) {
+      return this.wrap(value, 0);
+    }
     const counter = { n: 0 };
     const message = value.message === undefined ? undefined : this.scrub(value.message, counter);
     return this.wrap({ ...value, ...(message !== undefined ? { message } : {}) }, counter.n);

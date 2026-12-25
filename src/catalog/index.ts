@@ -323,7 +323,11 @@ export class WicketCatalog implements Catalog {
           this.serversMissingCache.add(serverId);
         }
 
-        const schemaValid = cachedDef === undefined ? true : this.schemaValidator.check(cachedDef.inputSchema).ok;
+        const schemaValid =
+          cachedDef === undefined
+            ? true
+            : this.schemaValidator.check(cachedDef.inputSchema).ok &&
+              (cachedDef.outputSchema === undefined || this.schemaValidator.check(cachedDef.outputSchema).ok);
 
         let state: 'available' | 'quarantined' = 'available';
         let quarantineReason: QuarantineReason | undefined;
@@ -669,7 +673,11 @@ export class WicketCatalog implements Catalog {
       }
 
       const schemaCheck = this.schemaValidator.check(projected.inputSchema);
-      if (!schemaCheck.ok) {
+      const outputSchemaCheck =
+        projected.outputSchema === undefined
+          ? { ok: true as const }
+          : this.schemaValidator.check(projected.outputSchema);
+      if (!schemaCheck.ok || !outputSchemaCheck.ok) {
         this.tools.set(id, {
           id,
           server: serverId,

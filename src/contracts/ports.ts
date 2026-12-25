@@ -128,13 +128,21 @@ export interface Redacted<T> {
   readonly unscanned: boolean;
 }
 
+export interface RedactOptions {
+  /**
+   * When true, disable built-in secret detectors (known values, known formats, entropy)
+   * while still running explicit `effect: redact` policy rules and tracking binary unscanned items.
+   */
+  readonly customRulesOnly?: boolean;
+}
+
 export interface Redactor {
   /** For logs, dialogs and receipts. Always active. */
   text(value: string): Redacted<string>;
   args(value: JsonObject): Redacted<JsonObject>;
   /** For data on its way to the model. Applies redact rules for the tool. */
-  result(tool: CanonicalToolId, value: UpstreamResult): Redacted<UpstreamResult>;
-  progress(tool: CanonicalToolId, value: ProgressUpdate): Redacted<ProgressUpdate>;
+  result(tool: CanonicalToolId, value: UpstreamResult, options?: RedactOptions): Redacted<UpstreamResult>;
+  progress(tool: CanonicalToolId, value: ProgressUpdate, options?: RedactOptions): Redacted<ProgressUpdate>;
   error(tool: CanonicalToolId, value: { message: string; data?: Json }): Redacted<{ message: string; data?: Json }>;
   /** Step 6 of the pipeline. */
   findInArgs(value: JsonObject): readonly RedactionCount[];

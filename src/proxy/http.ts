@@ -133,6 +133,7 @@ function rejectPlain(res: ServerResponse, status: number, body = ''): void {
   res.writeHead(status, {
     'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store',
+    Connection: 'close',
   });
   res.end(body);
 }
@@ -226,7 +227,10 @@ export async function startWicketHttpServer(options: WicketHttpServerOptions): P
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error): void => {
       server.off('listening', onListening);
-      reject(error);
+      void mcpHandler
+        .close()
+        .catch(() => undefined)
+        .finally(() => reject(error));
     };
     const onListening = (): void => {
       server.off('error', onError);
@@ -239,8 +243,11 @@ export async function startWicketHttpServer(options: WicketHttpServerOptions): P
 
   const address = server.address();
   if (address === null || typeof address !== 'object') {
-    await mcpHandler.close();
-    server.close();
+    try {
+      await mcpHandler.close();
+    } finally {
+      server.close();
+    }
     throw new Error('Failed to resolve bound HTTP server address.');
   }
   boundPort = address.port;
@@ -257,11 +264,14 @@ export async function startWicketHttpServer(options: WicketHttpServerOptions): P
     if (closingPromise !== undefined) return closingPromise;
     closingPromise = (async () => {
       unsubscribeCatalog?.();
-      await mcpHandler.close();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        server.closeAllConnections();
-      });
+      try {
+        await mcpHandler.close();
+      } finally {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      }
     })();
     return closingPromise;
   };

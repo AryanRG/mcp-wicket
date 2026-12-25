@@ -122,8 +122,8 @@ function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown
 export function clientSupportsFormElicitation(capabilities: ClientCapabilities | undefined): boolean {
   const elicitation = capabilities?.elicitation;
   if (!isPlainRecord(elicitation)) return false;
-  if (elicitation['form'] !== undefined) return true;
-  return elicitation['url'] === undefined;
+  if (isPlainRecord(elicitation['form'])) return true;
+  return elicitation['form'] === undefined && elicitation['url'] === undefined;
 }
 
 function extractClientCapabilities(
@@ -160,7 +160,7 @@ function extractClientInfo(
   if (raw === undefined || typeof raw.name !== 'string') {
     return undefined;
   }
-  return raw.version !== undefined ? { name: raw.name, version: raw.version } : { name: raw.name };
+  return typeof raw.version === 'string' ? { name: raw.name, version: raw.version } : { name: raw.name };
 }
 
 function resolveApprovalAvailability(
@@ -270,7 +270,14 @@ export function createWicketServerFactory(
       canConfirm: boolean,
       client: { readonly name: string; readonly version?: string } | undefined,
     ): Promise<CallToolResult | InputRequiredResult> => {
-      const confirmation = extractConfirmReply(serverCtx);
+      const rawConfirmation = extractConfirmReply(serverCtx);
+      const confirmation =
+        rawConfirmation !== undefined && transport === 'http' && rawConfirmation.state.allowSessionPermitted
+          ? {
+              ...rawConfirmation,
+              state: { ...rawConfirmation.state, allowSessionPermitted: false },
+            }
+          : rawConfirmation;
       const progressToken = serverCtx.mcpReq._meta?.progressToken;
       const onProgress =
         progressToken !== undefined
@@ -308,8 +315,18 @@ export function createWicketServerFactory(
             return formatUpstreamResult(outcome.result);
           case 'refused':
             return formatRefusalResult(outcome.code, outcome.message, outcome.receipt);
-          case 'needs_confirmation':
-            return await buildConfirmInputRequired(outcome.prompt, deps.signer, serverCtx);
+          case 'needs_confirmation': {
+            const prompt =
+              transport === 'http' &&
+              (outcome.prompt.state.allowSessionPermitted || outcome.prompt.choices.includes('allow_session'))
+                ? {
+                    ...outcome.prompt,
+                    choices: outcome.prompt.choices.filter((choice) => choice !== 'allow_session'),
+                    state: { ...outcome.prompt.state, allowSessionPermitted: false },
+                  }
+                : outcome.prompt;
+            return await buildConfirmInputRequired(prompt, deps.signer, serverCtx);
+          }
         }
       } catch (error) {
         deps.logger?.log('error', 'unexpected error from call pipeline', {

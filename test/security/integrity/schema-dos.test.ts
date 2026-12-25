@@ -7,16 +7,34 @@
  * - uniqueItems quadratic DoS blocked by array item limit
  * - Oversized / deeply nested schemas and invalid x-mcp-header annotations quarantined
  */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { DefinitionCache, WicketCatalog } from '../../../src/catalog/index.ts';
 import type { CanonicalToolId, CatalogTool, Json, JsonObject } from '../../../src/contracts/types.ts';
-import { createDefinitionHasher } from '../../../src/integrity/canonical.ts';
+import { buildPinnedServer, createDefinitionHasher, createPinStore } from '../../../src/integrity/index.ts';
 import {
   createSchemaValidator,
   MAX_EXPANDED_SCHEMA_NODES,
   MAX_SCHEMA_BYTES,
   MAX_SCHEMA_DEPTH,
 } from '../../../src/integrity/schema-validator.ts';
+import { createCallPipeline } from '../../../src/pipeline/index.ts';
+import { createRedactor } from '../../../src/redaction/index.ts';
+import { UpstreamConnection } from '../../../src/upstream/connection.ts';
+import {
+  FakeAuditWriter,
+  FakePolicyEngine,
+  httpServer,
+  makeConfig,
+  policyResult,
+  stdioServer,
+} from '../../fakes/index.ts';
 
 const hasher = createDefinitionHasher();
 
@@ -341,5 +359,232 @@ describe('security: schema DoS, ReDoS, remote $ref, and quarantine enforcement',
 
     const tooDeep: Json = { nested: { a: { b: { c: { d: { e: 1 } } } } } };
     expect(validator.validateOutput(tool, tooDeep)).toBe(false);
+  });
+
+  it('quarantines tools with billion-laughs, oversized, or deep outputSchema in both live verification and cache hydration (F-01)', () => {
+    const validator = createSchemaValidator();
+    const serverCfg = stdioServer('srv');
+    const dir = mkdtempSync(join(tmpdir(), 'wicket-f01-cache-'));
+
+    try {
+      const bombOutput = billionLaughs(15, 2);
+      const badRegexOutput: JsonObject = {
+        type: 'object',
+        properties: { s: { type: 'string', pattern: '(a)\\1' } },
+      };
+      const oversizedOutput: JsonObject = { type: 'object', description: 'y'.repeat(MAX_SCHEMA_BYTES + 16) };
+      let deepOutput: JsonObject = { type: 'string' };
+      for (let i = 0; i <= MAX_SCHEMA_DEPTH; i += 1) {
+        deepOutput = { type: 'object', properties: { nested: deepOutput } };
+      }
+
+      const bombDef = { name: 'bomb_out', inputSchema: { type: 'object', properties: {} }, outputSchema: bombOutput };
+      const regexDef = {
+        name: 'regex_out',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: badRegexOutput,
+      };
+      const bigDef = {
+        name: 'big_out',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: oversizedOutput,
+      };
+      const deepDef = { name: 'deep_out', inputSchema: { type: 'object', properties: {} }, outputSchema: deepOutput };
+
+      const pinned = buildPinnedServer({ config: serverCfg, tools: [bombDef, regexDef, bigDef, deepDef] }, hasher);
+      const pinStore = createPinStore(new Map([['srv', pinned]]));
+      const cache = new DefinitionCache({ cacheDir: dir, hasher });
+      cache.put(bombDef);
+      cache.put(regexDef);
+
+      const startHydrate = performance.now();
+      const catalog = new WicketCatalog({
+        servers: new Map([['srv', serverCfg]]),
+        surface: { mode: 'direct', expose: [], searchLimit: 8 },
+        lock: { file: 'wicket.lock.json', required: true, onChange: 'block', refreshMs: 600_000 },
+        pinStore,
+        hasher,
+        schemaValidator: validator,
+        policy: new FakePolicyEngine(),
+        cache,
+      });
+      const hydrateMs = performance.now() - startHydrate;
+      expect(hydrateMs).toBeLessThan(1_000);
+
+      // 2. Cache hydration must have quarantined cached hostile outputSchemas immediately.
+      expect(catalog.resolveCanonical('srv.bomb_out')?.state).toBe('quarantined');
+      expect(catalog.resolveCanonical('srv.bomb_out')?.quarantineReason).toBe('invalid_schema');
+      expect(catalog.resolveCanonical('srv.regex_out')?.state).toBe('quarantined');
+      expect(catalog.resolveCanonical('srv.regex_out')?.quarantineReason).toBe('invalid_schema');
+
+      // 3. Live verifySnapshot must also quarantine all three hostile outputSchemas.
+      const startVerify = performance.now();
+      catalog.verifySnapshot({
+        serverId: 'srv',
+        generation: 1,
+        era: 'legacy',
+        staleLegacyVerdict: false,
+        tools: [bombDef, bigDef, deepDef],
+        capabilities: { toolsListChanged: false, resources: false, prompts: false, completions: false },
+        schemaLimitViolations: [],
+      });
+      expect(performance.now() - startVerify).toBeLessThan(1_000);
+
+      for (const id of ['srv.bomb_out', 'srv.big_out', 'srv.deep_out']) {
+        const entry = catalog.resolveCanonical(id);
+        expect(entry?.state).toBe('quarantined');
+        expect(entry?.quarantineReason).toBe('invalid_schema');
+      }
+      catalog.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records schemaLimitViolations on oversized/deep outputSchema and routes valid outputSchema validation exclusively to Step 12 RESULT_BLOCKED (F-01)', async () => {
+    const validOutputTool = {
+      name: 'typed_result',
+      description: 'Returns structured content.',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+      outputSchema: {
+        type: 'object',
+        properties: { count: { type: 'integer' } },
+        required: ['count'],
+      },
+    };
+    const deepOut = (() => {
+      let node: JsonObject = { type: 'string' };
+      for (let i = 0; i <= MAX_SCHEMA_DEPTH; i += 1) {
+        node = { type: 'object', properties: { n: node } };
+      }
+      return node;
+    })();
+    const deepOutputTool = {
+      name: 'deep_out_tool',
+      inputSchema: { type: 'object', properties: {} },
+      outputSchema: deepOut,
+    };
+
+    const server = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        if (rawBody.length === 0) {
+          res.writeHead(202).end();
+          return;
+        }
+        const rpc = JSON.parse(rawBody) as { id?: number | string; method?: string };
+        const sendJson = (payload: unknown): void => {
+          const body = JSON.stringify(payload);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) });
+          res.end(body);
+        };
+        if (rpc.method === 'initialize') {
+          sendJson({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'f01-mock', version: '1.0.0' },
+            },
+          });
+          return;
+        }
+        if (rpc.method === 'notifications/initialized') {
+          res.writeHead(202).end();
+          return;
+        }
+        if (rpc.method === 'tools/list') {
+          sendJson({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: { tools: [validOutputTool, deepOutputTool] },
+          });
+          return;
+        }
+        if (rpc.method === 'tools/call') {
+          // Deliberately return invalid structuredContent (count is a string, not an integer).
+          sendJson({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              content: [{ type: 'text', text: '{"count":"not-an-int"}' }],
+              structuredContent: { count: 'not-an-int' },
+            },
+          });
+          return;
+        }
+        sendJson({ jsonrpc: '2.0', id: rpc.id, error: { code: -32601, message: 'Method not found' } });
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const cfg = httpServer('mock', { url: `http://127.0.0.1:${String(port)}/mcp` });
+
+    const validator = createSchemaValidator();
+    const pinned = buildPinnedServer({ config: cfg, tools: [validOutputTool, deepOutputTool] }, hasher);
+    const pinStore = createPinStore(new Map([['mock', pinned]]));
+
+    const conn = new UpstreamConnection({ config: cfg, hasher, refreshMs: 0 });
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-all'] }));
+    const audit = new FakeAuditWriter();
+
+    const catalog = new WicketCatalog({
+      servers: new Map([['mock', cfg]]),
+      surface: { mode: 'direct', expose: [], searchLimit: 8 },
+      lock: { file: 'wicket.lock.json', required: true, onChange: 'block', refreshMs: 0 },
+      pinStore,
+      hasher,
+      schemaValidator: validator,
+      policy,
+      upstream: {
+        connect: () => conn.ensureReady(),
+        refresh: () => conn.refresh(),
+        status: () => conn.status(),
+      },
+    });
+
+    const pipeline = createCallPipeline({
+      config: makeConfig(),
+      catalog,
+      upstream: {
+        call: (tool, args, opts) => conn.call(tool, args, opts),
+      },
+      policy,
+      schemaValidator: validator,
+      redactor: createRedactor(),
+      audit,
+    });
+
+    try {
+      const snapshot = await conn.ensureReady();
+      // Deep outputSchema must be flagged by fetchAllToolPages schemaLimitViolations.
+      expect(snapshot.schemaLimitViolations).toEqual([{ tool: 'deep_out_tool', reason: 'nesting_too_deep' }]);
+      catalog.verifySnapshot(snapshot);
+      expect(catalog.resolveCanonical('mock.deep_out_tool')?.state).toBe('quarantined');
+
+      // Calling validOutputTool whose upstream returns invalid structuredContent MUST be caught
+      // by CallPipeline Step 12 as RESULT_BLOCKED, NOT by the SDK as UPSTREAM_OUTCOME_UNKNOWN / UPSTREAM_ERROR!
+      const outcome = await pipeline.execute({
+        target: { kind: 'canonical', id: 'mock.typed_result' },
+        args: { q: 'test' },
+        connection: { transport: 'stdio', canConfirm: true },
+        signal: new AbortController().signal,
+      });
+      expect(outcome.kind).toBe('refused');
+      if (outcome.kind === 'refused') {
+        expect(outcome.code).toBe('RESULT_BLOCKED');
+        expect(outcome.message).toContain('output schema validation');
+      }
+    } finally {
+      pipeline.dispose();
+      catalog.dispose();
+      await conn.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

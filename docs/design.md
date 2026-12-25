@@ -1350,7 +1350,7 @@ Session approvals last for one stdio process and are never written to disk. They
 
 **Flow**
 
-1. If a stored approval covers every entry of `confirmRules`, continue. Otherwise, if the client did not declare form elicitation or `--headless` is set, apply `confirm.unavailable` (deny by default).
+1. If `--headless` is set, deny with `CONFIRM_UNAVAILABLE` regardless of `confirm.unavailable`. Otherwise, if a stored approval covers every entry of `confirmRules`, continue. Otherwise, if the client did not declare form elicitation, apply `confirm.unavailable` (deny by default).
 2. Otherwise the pipeline returns `needs_confirmation` with the prompt and an unsigned state payload. The proxy signs the payload and returns `inputRequired` with it as `requestState`. On older stdio connections, the SDK's shim converts this to an `elicitation/create` request.
 3. The client answers and sends the call again. The SDK runs `ServerOptions.requestState.verify` **before** the tool handler. If the state is forged, damaged or expired, the SDK returns JSON-RPC error `-32602` and the pipeline never runs. Wicket's verify function wraps the SDK codec and writes a `confirm_state_rejected` receipt before it throws.
 4. The proxy passes the verified payload and the parsed answer to the pipeline. The entire pipeline runs again with the supplied arguments. An approval never skips resolution, pinning, schema or `deny` rules.

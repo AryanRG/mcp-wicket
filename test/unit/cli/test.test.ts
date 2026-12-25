@@ -318,4 +318,66 @@ cases:
     ).toBe(2);
     expect(ioLink.err.join('')).toContain('symlink');
   });
+
+  it('succeeds offline when wicket.yaml references unset ${VAR} placeholders while still validating placeholder syntax (F-08)', async () => {
+    const unsetConfigPath = join(root, 'unset-env.yaml');
+    await writeFile(
+      unsetConfigPath,
+      [
+        'version: 1',
+        'defaults:',
+        '  action: deny',
+        'servers:',
+        '  prod:',
+        '    transport: http',
+        '    url: "https://${UNSET_PROD_HOST}/mcp"',
+        '    headers:',
+        '      Authorization: "Bearer ${UNSET_PROD_SECRET}"',
+        '  local:',
+        '    transport: stdio',
+        '    command: node',
+        '    args: ["server.js"]',
+        '    env:',
+        '      DB_PASS: "${UNSET_DB_PASSWORD}"',
+        'rules:',
+        '  - id: allow-read',
+        '    effect: allow',
+        '    tools: ["prod.get_item"]',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // None of UNSET_PROD_HOST, UNSET_PROD_SECRET, UNSET_DB_PASSWORD are set in io.env.
+    const io = fakeCommandIo({ XDG_STATE_HOME: stateDir });
+    const exit = await runTest({ config: unsetConfigPath, tool: 'prod.get_item', args: '{}', json: true }, io, {
+      cwd: root,
+      platform: 'linux',
+    });
+
+    expect(exit).toBe(0);
+    const parsed = JSON.parse(io.out.join('')) as Record<string, unknown>;
+    expect(parsed['decision']).toBe('allow');
+    expect(parsed['decidedBy']).toBe('allow-read');
+
+    // Malformed placeholder syntax must still fail with exit 2.
+    const badSyntaxPath = join(root, 'bad-placeholder.yaml');
+    await writeFile(
+      badSyntaxPath,
+      [
+        'version: 1',
+        'servers:',
+        '  local:',
+        '    transport: stdio',
+        '    command: node',
+        '    env:',
+        '      BAD: "${NOT VALID}"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const ioBad = fakeCommandIo({ XDG_STATE_HOME: stateDir });
+    expect(await runTest({ config: badSyntaxPath, tool: 'local.ping', args: '{}' }, ioBad, { cwd: root })).toBe(2);
+    expect(ioBad.err.join('')).toContain('invalid variable reference');
+  });
 });

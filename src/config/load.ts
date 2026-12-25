@@ -16,6 +16,7 @@ import type { Alias, CST, Node, Pair, YAMLError } from 'yaml';
 import type {
   ConditionConfig,
   ConfigLoader,
+  ConfigLoadOptions,
   ConfiguredValue,
   FsPathCheck,
   LoadedConfig,
@@ -663,11 +664,13 @@ class Converter {
   readonly #checker: Checker;
   /** Undefined for a file that is only rendered. Its references are checked, not expanded. */
   readonly #env: Environment | undefined;
+  readonly #allowUnsetEnv: boolean;
 
-  constructor(file: FileConfig, checker: Checker, env: Environment | undefined) {
+  constructor(file: FileConfig, checker: Checker, env: Environment | undefined, allowUnsetEnv = false) {
     this.#file = file;
     this.#checker = checker;
     this.#env = env;
+    this.#allowUnsetEnv = allowUnsetEnv;
   }
 
   convert(): WicketConfig {
@@ -837,7 +840,7 @@ class Converter {
   /** Expands one setting. After a reported problem the text is returned as written. */
   #expand(text: string, path: Path): Expansion | undefined {
     try {
-      if (this.#env !== undefined) return expand(text, this.#env);
+      if (this.#env !== undefined) return expand(text, this.#env, { allowUnset: this.#allowUnsetEnv });
       parseTemplate(text);
       return { value: text, variables: [], references: [] };
     } catch (error) {
@@ -850,7 +853,8 @@ class Converter {
   #url(server: string, text: string, path: Path): string {
     const expanded = this.#expand(text, path);
     if (expanded === undefined) return text;
-    const problem = this.#env === undefined ? templateUrlProblem(text) : urlProblem(expanded.value);
+    const problem =
+      this.#env === undefined || expanded.hasUnset === true ? templateUrlProblem(text) : urlProblem(expanded.value);
     if (problem !== undefined) this.#checker.add(path, problem);
     this.#record({ server, setting: 'url', name: 'url' }, expanded);
     return expanded.value;
@@ -1109,19 +1113,20 @@ function convertText(
   file: string,
   text: string,
   env: Environment | undefined,
+  allowUnsetEnv = false,
 ): Pick<LoadedConfig, 'config' | 'configuredValues' | 'warnings'> {
   const { value, location } = parseYaml(file, text);
   const checker = new Checker(file, text, location);
-  const converter = new Converter(checkStructure(value, checker), checker, env);
+  const converter = new Converter(checkStructure(value, checker), checker, env, allowUnsetEnv);
   const config = converter.convert();
   checker.done();
   return { config, configuredValues: converter.configuredValues, warnings: converter.warnings };
 }
 
-async function load(path: string, env: Environment): Promise<LoadedConfig> {
+async function load(path: string, env: Environment, options?: ConfigLoadOptions): Promise<LoadedConfig> {
   const file = resolve(path);
   const bytes = await readConfigFile(file);
-  const converted = convertText(file, decode(file, bytes), env);
+  const converted = convertText(file, decode(file, bytes), env, options?.allowUnsetEnv === true);
   const configHash = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
   return deepFreeze({ ...converted, path: file, configHash });
 }

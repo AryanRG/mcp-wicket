@@ -11,6 +11,12 @@ export interface Expansion {
   readonly variables: readonly string[];
   /** The text that each reference was replaced with, in order. */
   readonly references: readonly { readonly name: string; readonly value: string }[];
+  /** True when allowUnset was enabled and at least one variable without default was unset. */
+  readonly hasUnset?: boolean;
+}
+
+export interface ExpandOptions {
+  readonly allowUnset?: boolean;
 }
 
 /** The message holds variable names and fixed words, never other text from the file or a value. */
@@ -51,9 +57,11 @@ export function parseTemplate(text: string): readonly TemplatePart[] {
 
 /**
  * Expands one setting. As in a shell, `:-` uses the default if the variable is unset or empty.
- * An unset variable without a default is an ExpansionError. Only own properties of `env` count.
+ * An unset variable without a default is an ExpansionError unless `options.allowUnset` is true.
+ * Only own properties of `env` count.
  */
-export function expand(text: string, env: Environment): Expansion {
+export function expand(text: string, env: Environment, options: ExpandOptions = {}): Expansion {
+  const allowUnset = options.allowUnset === true;
   const variables = new Set<string>();
   const unset = new Set<string>();
   const references: { name: string; value: string }[] = [];
@@ -65,17 +73,22 @@ export function expand(text: string, env: Environment): Expansion {
     }
     variables.add(part.name);
     const current = Object.hasOwn(env, part.name) ? env[part.name] : undefined;
-    const text = part.fallback !== undefined && (current === undefined || current === '') ? part.fallback : current;
-    if (text === undefined) {
+    const resolved = part.fallback !== undefined && (current === undefined || current === '') ? part.fallback : current;
+    if (resolved === undefined) {
       unset.add(part.name);
       continue;
     }
-    value += text;
-    references.push({ name: part.name, value: text });
+    value += resolved;
+    references.push({ name: part.name, value: resolved });
   }
-  if (unset.size > 0) {
+  if (unset.size > 0 && !allowUnset) {
     const names = [...unset].join(', ');
     throw new ExpansionError(`environment variable not set, and no default given: ${names}`);
   }
-  return Object.freeze({ value, variables: Object.freeze([...variables]), references: Object.freeze(references) });
+  return Object.freeze({
+    value,
+    variables: Object.freeze([...variables]),
+    references: Object.freeze(references),
+    ...(unset.size > 0 ? { hasUnset: true } : {}),
+  });
 }

@@ -12,7 +12,14 @@ export {
 } from './json.js';
 export type { ArgumentLimits, JsonLimitReason, MeasureJsonResult } from './json.js';
 
-export { createNonceStore, DEFAULT_NONCE_TTL_MS, generateNonce, MAX_NONCE_ENTRIES } from './nonces.js';
+export {
+  computeNonceTtlMs,
+  createNonceStore,
+  DEFAULT_NONCE_TTL_MS,
+  generateNonce,
+  MAX_NONCE_ENTRIES,
+  NONCE_TTL_SAFETY_MARGIN_MS,
+} from './nonces.js';
 export type { NonceConsumeResult, NonceStore, NonceStoreOptions } from './nonces.js';
 
 export { createSessionApprovals, isCoveredBySessionApprovals, SECRETS_INPUT_RULE_ID } from './session-approvals.js';

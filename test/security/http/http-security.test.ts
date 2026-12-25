@@ -12,8 +12,9 @@
  * - Enforces headersTimeout and requestTimeout against slow headers.
  * - Every rejected request results in ZERO CallPipeline invocations.
  */
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
+import type { AddressInfo } from 'node:net';
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
@@ -29,6 +30,7 @@ import {
   startWicketHttpServer,
 } from '../../../src/proxy/index.ts';
 import type { WicketHttpServerHandle, WicketProxyDeps } from '../../../src/proxy/index.ts';
+import { createAuthObservingFetch } from '../../../src/upstream/era-probe.ts';
 import {
   FakeAuditWriter,
   FakeCallPipeline,
@@ -470,6 +472,74 @@ describe('HTTP server security hardening (design 6.11)', () => {
       expect(result.data).toMatch(/^HTTP\/1\.1 408\b/);
     } finally {
       await fastTimeoutServer.close();
+    }
+  });
+
+  it('aborts oversized HTTP upstream JSON and SSE responses without OOM (F-05)', async () => {
+    const server = createHttpServer((req, res) => {
+      if (req.url === '/content-length-big') {
+        const body = JSON.stringify({ data: 'A'.repeat(4096) });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body)),
+        });
+        res.end(body);
+        return;
+      }
+      if (req.url === '/chunked-big') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.write('{"data":"');
+        for (let i = 0; i < 16; i += 1) {
+          res.write('B'.repeat(256));
+        }
+        res.end('"}');
+        return;
+      }
+      if (req.url === '/sse-multi-ok') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        // Three separate 600-byte events (total 1800 > 1024 limit, each event < 1024).
+        for (let i = 0; i < 3; i += 1) {
+          res.write(`data: ${'C'.repeat(580)}\n\n`);
+        }
+        res.end();
+        return;
+      }
+      if (req.url === '/sse-single-big') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: ');
+        for (let i = 0; i < 8; i += 1) {
+          res.write('D'.repeat(256));
+        }
+        res.end('\n\n');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, LOOPBACK_HOST, resolve));
+    const port = (server.address() as AddressInfo).port;
+    const boundedFetch = createAuthObservingFetch(() => undefined, { maxMessageBytes: 1024 });
+
+    try {
+      // 1. Declared Content-Length > maxMessageBytes rejects immediately before body consumption.
+      await expect(boundedFetch(`http://${LOOPBACK_HOST}:${String(port)}/content-length-big`)).rejects.toThrow(
+        /exceeded size limit/,
+      );
+
+      // 2. Chunked JSON response without Content-Length > maxMessageBytes aborts mid-stream.
+      const chunkedRes = await boundedFetch(`http://${LOOPBACK_HOST}:${String(port)}/chunked-big`);
+      await expect(chunkedRes.text()).rejects.toThrow(/exceeded size limit/);
+
+      // 3. Multiple small SSE events whose total exceeds maxMessageBytes still succeed (resets on \n\n).
+      const sseOkRes = await boundedFetch(`http://${LOOPBACK_HOST}:${String(port)}/sse-multi-ok`);
+      const sseText = await sseOkRes.text();
+      expect(sseText.length).toBeGreaterThan(1024);
+
+      // 4. Single SSE event exceeding maxMessageBytes without event boundary aborts mid-stream.
+      const sseBigRes = await boundedFetch(`http://${LOOPBACK_HOST}:${String(port)}/sse-single-big`);
+      await expect(sseBigRes.text()).rejects.toThrow(/exceeded size limit/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
