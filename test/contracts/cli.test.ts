@@ -79,11 +79,21 @@ describe('command registry', () => {
   });
 });
 
+const STUB_NAMES: readonly CommandName[] = ['serve', 'lock', 'test', 'budget', 'audit'];
+
 describe('main', () => {
-  it.each(NAMES)('%s stub returns 70 and explains itself on stderr', async (name) => {
+  it.each(STUB_NAMES)('%s stub returns 70 and explains itself on stderr', async (name) => {
     const io = fakeCommandIo();
     expect(await main([name], io)).toBe(70);
     expect(io.err.join('')).toBe(`mcp-wicket ${name}: not implemented yet\n`);
+    expect(io.out).toEqual([]);
+  });
+
+  it('init without --from or --restore returns 2 with a helpful usage error on stderr', async () => {
+    const io = fakeCommandIo();
+    expect(await main(['init'], io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket init:');
+    expect(io.err.join('')).toContain('--from');
     expect(io.out).toEqual([]);
   });
 
