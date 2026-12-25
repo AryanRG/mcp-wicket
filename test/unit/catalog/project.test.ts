@@ -102,6 +102,99 @@ describe('catalog/project', () => {
       }
       expect(projectToolDefinition({ name: 'deep_tool', inputSchema: deep })).toBeUndefined();
     });
+
+    it('deeply freezes the projected ToolDefinition and all nested objects and arrays', () => {
+      const projected = projectToolDefinition({
+        name: 'create_issue',
+        title: 'Create Issue',
+        description: 'Open a new issue.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            labels: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['title'],
+        },
+        outputSchema: { type: 'object', properties: { id: { type: 'integer' } } },
+        annotations: { readOnlyHint: false },
+      });
+
+      expect(projected).toBeDefined();
+      if (projected === undefined) return;
+
+      expect(Object.isFrozen(projected)).toBe(true);
+      expect(Object.isFrozen(projected.inputSchema)).toBe(true);
+      expect(Object.isFrozen(projected.inputSchema['properties'])).toBe(true);
+      expect(Object.isFrozen(projected.inputSchema['required'])).toBe(true);
+      expect(Object.isFrozen(projected.outputSchema)).toBe(true);
+      expect(Object.isFrozen(projected.annotations)).toBe(true);
+
+      const props = projected.inputSchema['properties'] as Record<string, Record<string, unknown>>;
+      expect(Object.isFrozen(props['labels'])).toBe(true);
+      expect(Object.isFrozen(props['labels']?.['items'])).toBe(true);
+
+      expect(() => {
+        (projected as unknown as Record<string, unknown>)['description'] = 'tampered';
+      }).toThrow(TypeError);
+      expect(() => {
+        (projected.inputSchema as Record<string, unknown>)['type'] = 'array';
+      }).toThrow(TypeError);
+      expect(() => {
+        (projected.inputSchema['required'] as unknown as string[]).push('evil');
+      }).toThrow(TypeError);
+    });
+
+    it('rejects non-plain objects like Date, Map, Set, RegExp, and class instances', () => {
+      class CustomBox {
+        readonly type = 'object';
+      }
+
+      const nonPlainValues: unknown[] = [
+        new Date(),
+        new Map<string, string>(),
+        new Set<string>(),
+        /pattern/i,
+        new CustomBox(),
+      ];
+
+      for (const value of nonPlainValues) {
+        expect(projectToolDefinition(value)).toBeUndefined();
+        expect(projectToolDefinition({ name: 'tool', inputSchema: value })).toBeUndefined();
+        expect(
+          projectToolDefinition({
+            name: 'tool',
+            inputSchema: { type: 'object', nested: value },
+          }),
+        ).toBeUndefined();
+        expect(
+          projectToolDefinition({
+            name: 'tool',
+            inputSchema: { type: 'object', list: [value] },
+          }),
+        ).toBeUndefined();
+        expect(
+          projectToolDefinition({
+            name: 'tool',
+            inputSchema: { type: 'object' },
+            outputSchema: value,
+          }),
+        ).toBeUndefined();
+        expect(
+          projectToolDefinition({
+            name: 'tool',
+            inputSchema: { type: 'object' },
+            annotations: value,
+          }),
+        ).toBeUndefined();
+      }
+
+      // Null-prototype plain records remain valid
+      const nullProtoSchema = Object.assign(Object.create(null) as Record<string, unknown>, { type: 'object' });
+      const projected = projectToolDefinition({ name: 'null_proto', inputSchema: nullProtoSchema });
+      expect(projected).toEqual({ name: 'null_proto', inputSchema: { type: 'object' } });
+      expect(Object.isFrozen(projected)).toBe(true);
+    });
   });
 
   describe('summary and truncation helpers', () => {

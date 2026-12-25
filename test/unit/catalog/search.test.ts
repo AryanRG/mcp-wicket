@@ -22,8 +22,19 @@ describe('catalog/search', () => {
     expect(splitIdentifierTokens('create_pull_request')).toEqual(['create', 'pull', 'request']);
     expect(splitIdentifierTokens('getPullRequestDiff')).toEqual(['get', 'Pull', 'Request', 'Diff']);
     expect(splitIdentifierTokens('parseHTMLDocument')).toEqual(['parse', 'HTML', 'Document']);
+    expect(splitIdentifierTokens('XMLHttpRequest')).toEqual(['XML', 'Http', 'Request']);
     expect(splitIdentifierTokens('k8s.rollout-status')).toEqual(['k8s', 'rollout', 'status']);
     expect(splitIdentifierTokens('listS3Buckets')).toEqual(['list', 'S3', 'Buckets']);
+  });
+
+  it('splits long uppercase runs in linear time without quadratic regex backtracking', () => {
+    const longUpper = 'A'.repeat(50_000);
+    const started = performance.now();
+    const tokens = splitIdentifierTokens(longUpper);
+    const elapsedMs = performance.now() - started;
+
+    expect(tokens).toEqual([longUpper]);
+    expect(elapsedMs).toBeLessThan(250);
   });
 
   it('ranks exact canonical ID and exact tool name matches before BM25 matches', () => {

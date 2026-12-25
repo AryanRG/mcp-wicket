@@ -82,7 +82,7 @@ interface IndexedDocument {
  * Splits text on _, -, ., whitespace, punctuation, and camelCase / acronym boundaries.
  */
 export function splitIdentifierTokens(text: string): string[] {
-  const expanded = text.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  const expanded = text.replace(/(?<=[A-Z])(?=[A-Z][a-z])/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
   return expanded.split(/[^A-Za-z0-9]+/).filter((token) => token.length > 0);
 }
 

@@ -154,10 +154,22 @@ export interface DescribeResult {
   readonly tools: readonly DescribeEntry[];
 }
 
-interface SharedAttempt {
+interface WaitableAttempt {
   readonly promise: Promise<UpstreamSnapshot>;
-  readonly controller: AbortController;
   waiters: number;
+  readonly onAllWaitersAborted: () => void;
+}
+
+interface SharedAttempt extends WaitableAttempt {
+  readonly controller: AbortController;
+}
+
+interface PendingRefresh extends WaitableAttempt {
+  readonly resolve: (snapshot: UpstreamSnapshot) => void;
+  readonly reject: (error: unknown) => void;
+  readonly controller: AbortController;
+  started: boolean;
+  cancelled: boolean;
 }
 
 function escapeDiagnostic(text: string): string {
@@ -173,7 +185,7 @@ function escapeDiagnostic(text: string): string {
   return out;
 }
 
-function waitForAttemptWithSignal(attempt: SharedAttempt, signal: AbortSignal): Promise<UpstreamSnapshot> {
+function waitForAttemptWithSignal(attempt: WaitableAttempt, signal: AbortSignal): Promise<UpstreamSnapshot> {
   if (signal.aborted) {
     return Promise.reject(new WicketError('UPSTREAM_UNAVAILABLE', 'Verification cancelled.'));
   }
@@ -191,7 +203,7 @@ function waitForAttemptWithSignal(attempt: SharedAttempt, signal: AbortSignal): 
     const onAbort = (): void => {
       cleanupWaiter();
       if (attempt.waiters === 0) {
-        attempt.controller.abort();
+        attempt.onAllWaitersAborted();
       }
       reject(new WicketError('UPSTREAM_UNAVAILABLE', 'Verification cancelled.'));
     };
@@ -216,6 +228,7 @@ function waitForAttemptWithSignal(attempt: SharedAttempt, signal: AbortSignal): 
 export class WicketCatalog implements Catalog {
   private readonly servers: ReadonlyMap<string, ServerConfig>;
   private readonly surface: SurfaceConfig;
+  private readonly searchExposedIds: ReadonlySet<string>;
   private readonly lock: LockConfig;
   private readonly pinStore: PinStore;
   private readonly hasher: DefinitionHasher;
@@ -235,6 +248,7 @@ export class WicketCatalog implements Catalog {
   private readonly verifiedGenerations = new Map<string, number>();
   private readonly liveVerifiedTools = new Map<string, Set<CanonicalToolId>>();
   private readonly inFlightAttempts = new Map<string, SharedAttempt>();
+  private readonly pendingRefreshes = new Map<string, PendingRefresh>();
   private readonly loadingServers = new Set<string>();
   private readonly serversMissingCache = new Set<string>();
   private readonly unsubscribeUpstream: (() => void) | undefined;
@@ -243,6 +257,7 @@ export class WicketCatalog implements Catalog {
   constructor(options: WicketCatalogOptions) {
     this.servers = new Map(options.servers);
     this.surface = options.surface;
+    this.searchExposedIds = options.surface.mode === 'search' ? new Set(options.surface.expose) : new Set();
     this.lock = options.lock;
     this.pinStore = options.pinStore;
     this.hasher = options.hasher;
@@ -296,7 +311,14 @@ export class WicketCatalog implements Catalog {
         const id = createCanonicalToolId(serverId, toolName);
         lockedIds.push(id);
 
-        const cachedDef = this.cache?.get(pinnedTool.definition);
+        const rawCachedDef = this.cache?.get(pinnedTool.definition);
+        const cachedDef = rawCachedDef !== undefined && rawCachedDef.name === toolName ? rawCachedDef : undefined;
+        if (rawCachedDef !== undefined && cachedDef === undefined) {
+          this.logger?.log('warn', 'definition cache name mismatch; ignored', {
+            server: serverId,
+            tool: id,
+          });
+        }
         if (cachedDef === undefined) {
           this.serversMissingCache.add(serverId);
         }
@@ -425,12 +447,12 @@ export class WicketCatalog implements Catalog {
    * the local cache (design 5.6). Does not block the caller.
    */
   startBackgroundLoading(signal?: AbortSignal): void {
-    if (this.upstream === undefined) return;
+    if (this.upstream === undefined || signal?.aborted === true) return;
     for (const serverId of [...this.serversMissingCache].sort(compareCodeUnits)) {
       if (this.verifiedGenerations.has(serverId)) continue;
       this.loadingServers.add(serverId);
       const effectiveSignal = signal ?? new AbortController().signal;
-      void this.runServerVerification(serverId, 'connect', effectiveSignal)
+      void this.runServerVerification(serverId, 'connect', effectiveSignal, false)
         .catch((error: unknown) => {
           this.logger?.log('warn', 'background catalog warmup failed', {
             server: serverId,
@@ -468,13 +490,14 @@ export class WicketCatalog implements Catalog {
     const verifiedGen = this.verifiedGenerations.get(serverId);
     const liveSet = this.liveVerifiedTools.get(serverId);
 
-    // Fast path: server is ready, no verification is in flight, and this generation is already verified.
+    // Fast path: server is ready, no verification or pending refresh is active, and this generation is already verified.
     if (
       status !== undefined &&
       status.state === 'ready' &&
       status.generation > 0 &&
       verifiedGen === status.generation &&
       !this.inFlightAttempts.has(serverId) &&
+      !this.pendingRefreshes.has(serverId) &&
       existing !== undefined &&
       existing.definition !== undefined &&
       liveSet?.has(tool) === true
@@ -491,11 +514,13 @@ export class WicketCatalog implements Catalog {
     }
 
     const mode: 'connect' | 'refresh' =
-      status !== undefined && status.state === 'ready' && verifiedGen !== undefined && status.generation !== verifiedGen
+      status !== undefined &&
+      (status.state === 'verifying' ||
+        (status.state === 'ready' && verifiedGen !== undefined && status.generation !== verifiedGen))
         ? 'refresh'
         : 'connect';
 
-    const snapshot = await this.runServerVerification(serverId, mode, signal);
+    const snapshot = await this.runServerVerification(serverId, mode, signal, false);
 
     const updated = this.tools.get(tool);
     if (updated === undefined) {
@@ -511,7 +536,7 @@ export class WicketCatalog implements Catalog {
     return {
       tool,
       definitionHash: updated.definitionHash,
-      generation: snapshot.generation,
+      generation: this.verifiedGenerations.get(serverId) ?? snapshot.generation,
     };
   }
 
@@ -523,7 +548,7 @@ export class WicketCatalog implements Catalog {
     if (this.upstream === undefined) {
       throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${serverId}" is not configured.`);
     }
-    return this.runServerVerification(serverId, 'refresh', signal ?? new AbortController().signal);
+    return this.runServerVerification(serverId, 'refresh', signal ?? new AbortController().signal, true);
   }
 
   /**
@@ -536,22 +561,46 @@ export class WicketCatalog implements Catalog {
     const serverConfig = this.servers.get(serverId);
     if (serverConfig === undefined) return false;
 
+    const currentVerifiedGen = this.verifiedGenerations.get(serverId) ?? 0;
+    if (snapshot.generation > 0 && snapshot.generation < currentVerifiedGen) {
+      this.logger?.log('warn', 'ignored stale out-of-order upstream snapshot', {
+        server: serverId,
+        snapshotGeneration: snapshot.generation,
+        verifiedGeneration: currentVerifiedGen,
+      });
+      return false;
+    }
+
     const pinnedServer = this.pinStore.server(serverId);
     const currentLaunchHash = this.hasher.launch(serverConfig);
     const launchChanged = pinnedServer !== undefined && pinnedServer.launch !== currentLaunchHash;
 
-    if (
-      pinnedServer !== undefined &&
-      pinnedServer.instructions !== undefined &&
-      snapshot.instructions !== undefined &&
-      this.hasher.text(snapshot.instructions) !== pinnedServer.instructions
-    ) {
-      this.logger?.log('warn', 'upstream instructions changed from lockfile', { server: serverId });
+    if (pinnedServer !== undefined) {
+      const liveInstructionsHash =
+        snapshot.instructions !== undefined ? this.hasher.text(snapshot.instructions) : undefined;
+      if (liveInstructionsHash !== pinnedServer.instructions) {
+        this.logger?.log('warn', 'upstream instructions changed from lockfile', { server: serverId });
+      }
     }
 
     const schemaViolations = new Set<string>(snapshot.schemaLimitViolations.map((v) => v.tool));
     const seenToolNames = new Set<string>();
     const liveVerified = new Set<CanonicalToolId>();
+
+    // Pre-scan for duplicate valid tool names from a hostile server.
+    const validNameCounts = new Map<string, number>();
+    for (const rawTool of snapshot.tools) {
+      if (isValidToolName(rawTool.name)) {
+        validNameCounts.set(rawTool.name, (validNameCounts.get(rawTool.name) ?? 0) + 1);
+      }
+    }
+    const duplicateToolNames = new Set<string>();
+    for (const [name, count] of validNameCounts) {
+      if (count > 1) {
+        duplicateToolNames.add(name);
+      }
+    }
+    const handledDuplicateNames = new Set<string>();
 
     // Remove stale quarantined invalid_name entries for this server before re-populating.
     for (const [key, entry] of this.tools) {
@@ -582,6 +631,28 @@ export class WicketCatalog implements Catalog {
       const id = createCanonicalToolId(serverId, rawTool.name);
       const previous = this.tools.get(id);
       const pinnedTool = pinnedServer?.tools.get(rawTool.name);
+
+      if (duplicateToolNames.has(rawTool.name)) {
+        liveVerified.delete(id);
+        if (!handledDuplicateNames.has(rawTool.name)) {
+          handledDuplicateNames.add(rawTool.name);
+          this.tools.set(id, {
+            id,
+            server: serverId,
+            ...(previous?.definition !== undefined ? { definition: previous.definition } : {}),
+            definitionHash: pinnedTool?.definition ?? previous?.definitionHash ?? '',
+            state: 'quarantined',
+            quarantineReason: 'changed',
+            allowUnknownArguments: serverConfig.allowUnknownArguments,
+          });
+          this.logger?.log('warn', 'quarantined tool due to duplicate tool name in upstream listing', {
+            server: serverId,
+            tool: id,
+            count: validNameCounts.get(rawTool.name) ?? 2,
+          });
+        }
+        continue;
+      }
 
       const projected = projectToolDefinition(rawTool);
       if (projected === undefined || schemaViolations.has(rawTool.name)) {
@@ -693,7 +764,7 @@ export class WicketCatalog implements Catalog {
       liveVerified.add(id);
     }
 
-    // Handle tools that disappeared from the live listing (design 6.7: report, no failure).
+    // Handle tools that disappeared from the live listing (design 5.4, 6.7: report, no failure).
     for (const [key, entry] of [...this.tools.entries()]) {
       if (entry.server !== serverId) continue;
       if (entry.quarantineReason === 'invalid_name') continue;
@@ -704,7 +775,15 @@ export class WicketCatalog implements Catalog {
           server: serverId,
           tool: key,
         });
-        this.tools.delete(key);
+        if (this.searchExposedIds.has(key)) {
+          this.tools.set(key, {
+            ...entry,
+            state: 'quarantined',
+            quarantineReason: entry.quarantineReason ?? 'changed',
+          });
+        } else {
+          this.tools.delete(key);
+        }
       }
     }
 
@@ -794,10 +873,10 @@ export class WicketCatalog implements Catalog {
     serverId: string,
     mode: 'connect' | 'refresh',
     signal: AbortSignal,
+    queueFollowUp = mode === 'refresh',
   ): Promise<UpstreamSnapshot> {
-    const existing = this.inFlightAttempts.get(serverId);
-    if (existing !== undefined) {
-      return waitForAttemptWithSignal(existing, signal);
+    if (signal.aborted) {
+      return Promise.reject(new WicketError('UPSTREAM_UNAVAILABLE', 'Verification cancelled.'));
     }
 
     const upstream = this.upstream;
@@ -805,39 +884,151 @@ export class WicketCatalog implements Catalog {
       return Promise.reject(new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${serverId}" is not configured.`));
     }
 
+    const existing = this.inFlightAttempts.get(serverId);
+    if (existing !== undefined && existing.controller.signal.aborted) {
+      this.inFlightAttempts.delete(serverId);
+    }
+
+    const active = this.inFlightAttempts.get(serverId);
+    if (active !== undefined) {
+      if (queueFollowUp) {
+        return waitForAttemptWithSignal(this.getOrCreatePendingRefresh(serverId), signal);
+      }
+      const pending = this.pendingRefreshes.get(serverId);
+      if (pending !== undefined && !pending.cancelled && !pending.started && !pending.controller.signal.aborted) {
+        return waitForAttemptWithSignal(pending, signal);
+      }
+      return waitForAttemptWithSignal(active, signal);
+    }
+
+    const attempt = this.startServerAttempt(serverId, mode, upstream);
+    return waitForAttemptWithSignal(attempt, signal);
+  }
+
+  private startServerAttempt(
+    serverId: string,
+    mode: 'connect' | 'refresh',
+    upstream: CatalogUpstreamSource,
+  ): SharedAttempt {
     const controller = new AbortController();
+    const attemptRef: { current: SharedAttempt | undefined } = { current: undefined };
+    let settled = false;
+
     const promise = (async (): Promise<UpstreamSnapshot> => {
       try {
         const snapshot =
           mode === 'refresh'
             ? await upstream.refresh(serverId, controller.signal)
             : await upstream.connect(serverId, controller.signal);
+        if (controller.signal.aborted) {
+          throw new WicketError('UPSTREAM_UNAVAILABLE', 'Verification cancelled.');
+        }
         this.verifySnapshot(snapshot);
         return snapshot;
       } catch (error) {
         if (error instanceof WicketError) throw error;
         throw new WicketError('UPSTREAM_UNAVAILABLE', `Failed to verify upstream "${serverId}".`);
+      } finally {
+        settled = true;
+        if (attemptRef.current !== undefined && this.inFlightAttempts.get(serverId) === attemptRef.current) {
+          this.inFlightAttempts.delete(serverId);
+        }
+        if (!controller.signal.aborted) {
+          this.drainPendingRefresh(serverId);
+        }
       }
     })();
 
     // Prevent unhandled rejection when all waiters abort before settlement.
     void promise.catch(() => undefined);
 
-    const attempt: SharedAttempt = { promise, controller, waiters: 0 };
-    this.inFlightAttempts.set(serverId, attempt);
+    const attempt: SharedAttempt = {
+      promise,
+      controller,
+      waiters: 0,
+      onAllWaitersAborted: () => {
+        if (this.inFlightAttempts.get(serverId) === attempt) {
+          this.inFlightAttempts.delete(serverId);
+        }
+        controller.abort();
+        this.drainPendingRefresh(serverId);
+      },
+    };
+    attemptRef.current = attempt;
+    if (!settled) {
+      this.inFlightAttempts.set(serverId, attempt);
+    }
+    return attempt;
+  }
 
-    void promise.finally(() => {
-      if (this.inFlightAttempts.get(serverId) === attempt) {
-        this.inFlightAttempts.delete(serverId);
-      }
+  private getOrCreatePendingRefresh(serverId: string): PendingRefresh {
+    const existing = this.pendingRefreshes.get(serverId);
+    if (existing !== undefined && !existing.cancelled && !existing.started && !existing.controller.signal.aborted) {
+      return existing;
+    }
+
+    let resolvePending: (snapshot: UpstreamSnapshot) => void = () => undefined;
+    let rejectPending: (error: unknown) => void = () => undefined;
+    const promise = new Promise<UpstreamSnapshot>((resolve, reject) => {
+      resolvePending = resolve;
+      rejectPending = reject;
     });
+    // Prevent unhandled rejection when all waiters abort before settlement.
+    void promise.catch(() => undefined);
 
-    return waitForAttemptWithSignal(attempt, signal);
+    const controller = new AbortController();
+    const pending: PendingRefresh = {
+      promise,
+      resolve: resolvePending,
+      reject: rejectPending,
+      controller,
+      waiters: 0,
+      started: false,
+      cancelled: false,
+      onAllWaitersAborted: () => {
+        if (!pending.started) {
+          pending.cancelled = true;
+          if (this.pendingRefreshes.get(serverId) === pending) {
+            this.pendingRefreshes.delete(serverId);
+          }
+          controller.abort();
+          pending.reject(new WicketError('UPSTREAM_UNAVAILABLE', 'Verification cancelled.'));
+        } else {
+          controller.abort();
+        }
+      },
+    };
+    this.pendingRefreshes.set(serverId, pending);
+    return pending;
+  }
+
+  private drainPendingRefresh(serverId: string): void {
+    if (this.inFlightAttempts.has(serverId)) return;
+    const pending = this.pendingRefreshes.get(serverId);
+    if (pending === undefined) return;
+    this.pendingRefreshes.delete(serverId);
+    if (pending.cancelled || pending.waiters === 0 || pending.controller.signal.aborted) {
+      return;
+    }
+    const upstream = this.upstream;
+    if (upstream === undefined) {
+      pending.reject(new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${serverId}" is not configured.`));
+      return;
+    }
+    pending.started = true;
+    const nextAttempt = this.startServerAttempt(serverId, 'refresh', upstream);
+    waitForAttemptWithSignal(nextAttempt, pending.controller.signal).then(
+      (snapshot) => pending.resolve(snapshot),
+      (error: unknown) => pending.reject(error),
+    );
   }
 
   private currentLoadingServers(): readonly string[] {
     const loading = new Set<string>(this.loadingServers);
     for (const serverId of this.inFlightAttempts.keys()) {
+      loading.add(serverId);
+    }
+    for (const serverId of this.pendingRefreshes.keys()) {
       loading.add(serverId);
     }
     for (const serverId of this.servers.keys()) {
@@ -876,7 +1067,8 @@ export class WicketCatalog implements Catalog {
   }
 
   private emitVisibleChange(): void {
-    for (const listener of this.listeners) {
+    for (const listener of [...this.listeners]) {
+      if (!this.listeners.has(listener)) continue;
       try {
         listener();
       } catch (error) {

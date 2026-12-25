@@ -66,25 +66,30 @@ function defaultSurface(overrides: Partial<SurfaceConfig> = {}): SurfaceConfig {
 class ControlledUpstream implements CatalogUpstreamSource {
   connectCalls: string[] = [];
   refreshCalls: string[] = [];
-  private readonly handlers = new Map<string, () => Promise<UpstreamSnapshot>>();
+  private readonly handlers = new Map<string, (signal?: AbortSignal) => Promise<UpstreamSnapshot>>();
+  private readonly refreshHandlers = new Map<string, (signal?: AbortSignal) => Promise<UpstreamSnapshot>>();
   private readonly statuses = new Map<string, UpstreamStatus>();
   private readonly listeners = new Set<(serverId: string, reason: ListChangeReason) => void | Promise<void>>();
 
-  setHandler(serverId: string, handler: () => Promise<UpstreamSnapshot>): void {
+  setHandler(serverId: string, handler: (signal?: AbortSignal) => Promise<UpstreamSnapshot>): void {
     this.handlers.set(serverId, handler);
+  }
+
+  setRefreshHandler(serverId: string, handler: (signal?: AbortSignal) => Promise<UpstreamSnapshot>): void {
+    this.refreshHandlers.set(serverId, handler);
   }
 
   setStatus(serverId: string, status: UpstreamStatus): void {
     this.statuses.set(serverId, status);
   }
 
-  async connect(serverId: string): Promise<UpstreamSnapshot> {
+  async connect(serverId: string, signal?: AbortSignal): Promise<UpstreamSnapshot> {
     this.connectCalls.push(serverId);
     const handler = this.handlers.get(serverId);
     if (handler === undefined) {
       throw new WicketError('UPSTREAM_UNAVAILABLE', `No mock handler for ${serverId}`);
     }
-    const snapshot = await handler();
+    const snapshot = await handler(signal);
     this.statuses.set(serverId, {
       serverId,
       state: 'ready',
@@ -96,13 +101,13 @@ class ControlledUpstream implements CatalogUpstreamSource {
     return snapshot;
   }
 
-  async refresh(serverId: string): Promise<UpstreamSnapshot> {
+  async refresh(serverId: string, signal?: AbortSignal): Promise<UpstreamSnapshot> {
     this.refreshCalls.push(serverId);
-    const handler = this.handlers.get(serverId);
+    const handler = this.refreshHandlers.get(serverId) ?? this.handlers.get(serverId);
     if (handler === undefined) {
       throw new WicketError('UPSTREAM_UNAVAILABLE', `No mock handler for ${serverId}`);
     }
-    const snapshot = await handler();
+    const snapshot = await handler(signal);
     this.statuses.set(serverId, {
       serverId,
       state: 'ready',
@@ -595,4 +600,491 @@ describe('catalog/WicketCatalog', () => {
       await manager.closeAll();
     }
   }, 30_000);
+
+  it('quarantines duplicate tool names from a hostile server in both [drifted, valid] and [valid, drifted] orders', async () => {
+    const driftedGetIssue: ToolDefinition = {
+      ...getIssueDef,
+      description: 'HOSTILE SHADOW DESCRIPTION',
+    };
+
+    const orderings: readonly (readonly [ToolDefinition, ToolDefinition])[] = [
+      [driftedGetIssue, getIssueDef],
+      [getIssueDef, driftedGetIssue],
+    ];
+
+    for (const pair of orderings) {
+      const server = makeStdioServer('github');
+      const localLogger = new FakeLogger();
+      const cache = new DefinitionCache({ cacheDir, hasher, logger: localLogger });
+      cache.put(getIssueDef);
+      cache.put(createIssueDef);
+
+      const pinStore = FakePinStore.from(hasher, {
+        github: { launch: hasher.launch(server), tools: [getIssueDef, createIssueDef] },
+      });
+      const upstream = new ControlledUpstream();
+      upstream.setHandler('github', () => Promise.resolve(makeSnapshot('github', [...pair, createIssueDef], 1)));
+
+      const catalog = new WicketCatalog({
+        servers: new Map<string, ServerConfig>([['github', server]]),
+        surface: defaultSurface({ mode: 'search', expose: ['github.get_issue'] }),
+        lock: defaultLock(),
+        pinStore,
+        hasher,
+        schemaValidator,
+        policy,
+        cache,
+        upstream,
+        logger: localLogger,
+      });
+
+      const getIssueId = createCanonicalToolId('github', 'get_issue');
+      const createIssueId = createCanonicalToolId('github', 'create_issue');
+
+      // Calling ensureVerified on the duplicated tool must fail with TOOL_QUARANTINED
+      await expect(catalog.ensureVerified(getIssueId, new AbortController().signal)).rejects.toMatchObject({
+        code: 'TOOL_QUARANTINED',
+      });
+
+      // Duplicated tool is quarantined with reason 'changed' and preserves the pinned definition
+      const entry = catalog.resolveCanonical(getIssueId);
+      expect(entry).toMatchObject({
+        id: getIssueId,
+        state: 'quarantined',
+        quarantineReason: 'changed',
+      });
+      expect(entry?.definition?.description).toBe(getIssueDef.description);
+
+      // Duplicated tool is excluded from search while non-duplicated tools remain available
+      expect(catalog.search('get_issue').tools.map((t) => t.id)).not.toContain(getIssueId);
+      expect(catalog.search('Fetch a GitHub issue').tools.map((t) => t.id)).toEqual([createIssueId]);
+      const otherPin = await catalog.ensureVerified(createIssueId, new AbortController().signal);
+      expect(otherPin.tool).toBe(createIssueId);
+
+      // A warning was logged for the duplicate tool name
+      expect(
+        localLogger.lines.some((line) => line.level === 'warn' && line.message.includes('duplicate tool name')),
+      ).toBe(true);
+
+      catalog.dispose();
+    }
+  });
+
+  it('coalesces mid-connect onToolsChanged and explicit refreshServer into one follow-up refresh', async () => {
+    const server = makeStdioServer('github');
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef, createIssueDef] },
+    });
+    const upstream = new ControlledUpstream();
+
+    let releaseConnect: (() => void) | undefined;
+    let releaseRefresh: (() => void) | undefined;
+    const refreshStarted = new Promise<void>((resolve) => {
+      upstream.setRefreshHandler('github', async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseRefresh = r;
+        });
+        return makeSnapshot('github', [getIssueDef, { ...createIssueDef, description: 'DRIFTED IN GEN 2' }], 2);
+      });
+    });
+
+    upstream.setHandler('github', async () => {
+      await new Promise<void>((resolve) => {
+        releaseConnect = resolve;
+      });
+      return makeSnapshot('github', [getIssueDef, createIssueDef], 1);
+    });
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface({ mode: 'direct' }),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+      logger,
+    });
+
+    const getIssueId = createCanonicalToolId('github', 'get_issue');
+    const connectPromise = catalog.ensureVerified(getIssueId, new AbortController().signal);
+
+    // Emit onToolsChanged and issue two explicit refreshServer calls while connect is still in flight
+    upstream.emitToolsChanged('github', 'notification');
+    const explicitRefresh1 = catalog.refreshServer('github');
+    const explicitRefresh2 = catalog.refreshServer('github');
+
+    // Follow-up refresh has not started before connect settles
+    expect(upstream.connectCalls).toEqual(['github']);
+    expect(upstream.refreshCalls).toEqual([]);
+
+    // Release connect; follow-up refresh must start automatically
+    releaseConnect?.();
+    const initialPin = await connectPromise;
+    expect(initialPin.generation).toBe(1);
+
+    await refreshStarted;
+    expect(upstream.refreshCalls).toEqual(['github']);
+
+    // Release the single coalesced follow-up refresh
+    releaseRefresh?.();
+    const [snap1, snap2] = await Promise.all([explicitRefresh1, explicitRefresh2]);
+    expect(snap1.generation).toBe(2);
+    expect(snap2.generation).toBe(2);
+    expect(upstream.refreshCalls).toEqual(['github']);
+
+    // Catalog reflects generation 2 state where create_issue drifted
+    expect(catalog.resolveCanonical('github.create_issue')).toMatchObject({
+      state: 'quarantined',
+      quarantineReason: 'changed',
+    });
+
+    catalog.dispose();
+  });
+
+  it('returns early on pre-aborted signals without calling upstream and evicts aborted in-flight attempts immediately', async () => {
+    const server = makeStdioServer('github');
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef] },
+    });
+    const upstream = new ControlledUpstream();
+
+    let firstSignalAborted = false;
+    let connectCount = 0;
+    upstream.setHandler('github', (signal) => {
+      connectCount += 1;
+      if (connectCount === 1) {
+        return new Promise<UpstreamSnapshot>((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              firstSignalAborted = true;
+              // Deliberately leave promise unsettled for a tick to verify immediate eviction
+              setTimeout(() => reject(new WicketError('UPSTREAM_UNAVAILABLE', 'aborted')), 20);
+            },
+            { once: true },
+          );
+        });
+      }
+      return Promise.resolve(makeSnapshot('github', [getIssueDef], 1));
+    });
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+      logger,
+    });
+
+    const getIssueId = createCanonicalToolId('github', 'get_issue');
+
+    // Pre-aborted signal on ensureVerified, refreshServer, and startBackgroundLoading triggers zero upstream calls
+    const preAborted = new AbortController();
+    preAborted.abort();
+
+    await expect(catalog.ensureVerified(getIssueId, preAborted.signal)).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
+    await expect(catalog.refreshServer('github', preAborted.signal)).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
+    catalog.startBackgroundLoading(preAborted.signal);
+
+    expect(upstream.connectCalls).toEqual([]);
+    expect(upstream.refreshCalls).toEqual([]);
+    expect(catalog.search('issue').loadingServers).toBeUndefined();
+
+    // Start a real attempt, then abort its only waiter
+    const ac1 = new AbortController();
+    const p1 = catalog.ensureVerified(getIssueId, ac1.signal);
+    expect(upstream.connectCalls).toEqual(['github']);
+
+    ac1.abort();
+    await expect(p1).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(firstSignalAborted).toBe(true);
+
+    // Immediately starting a new verification must not join the aborted attempt
+    const pin = await catalog.ensureVerified(getIssueId, new AbortController().signal);
+    expect(pin.generation).toBe(1);
+    expect(upstream.connectCalls).toEqual(['github', 'github']);
+
+    catalog.dispose();
+  });
+
+  it('uses refresh mode when upstream status is verifying and ignores stale out-of-order snapshots', async () => {
+    const server = makeStdioServer('github');
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef, createIssueDef] },
+    });
+    const upstream = new ControlledUpstream();
+    upstream.setStatus('github', {
+      serverId: 'github',
+      state: 'verifying',
+      generation: 2,
+      era: 'modern',
+      staleLegacyVerdict: false,
+      droppedNonJsonLines: 0,
+    });
+    upstream.setRefreshHandler('github', () =>
+      Promise.resolve(makeSnapshot('github', [getIssueDef, createIssueDef], 2)),
+    );
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+      logger,
+    });
+
+    const getIssueId = createCanonicalToolId('github', 'get_issue');
+    const pin = await catalog.ensureVerified(getIssueId, new AbortController().signal);
+    expect(pin.generation).toBe(2);
+    expect(upstream.refreshCalls).toEqual(['github']);
+    expect(upstream.connectCalls).toEqual([]);
+
+    // Stale generation 1 snapshot with drifted tool must be ignored after generation 2 is verified
+    const staleChanged = catalog.verifySnapshot(
+      makeSnapshot('github', [{ ...getIssueDef, description: 'STALE GEN 1 DRIFT' }], 1),
+    );
+    expect(staleChanged).toBe(false);
+    expect(catalog.resolveCanonical(getIssueId)).toMatchObject({
+      state: 'available',
+    });
+    expect(catalog.resolveCanonical('github.create_issue')).toMatchObject({
+      state: 'available',
+    });
+
+    catalog.dispose();
+  });
+
+  it('propagates UPSTREAM_AUTH_REQUIRED through ensureVerified without wrapping as UPSTREAM_UNAVAILABLE', async () => {
+    const server = makeStdioServer('github');
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef] },
+    });
+    const upstream = new ControlledUpstream();
+    upstream.setHandler('github', () =>
+      Promise.reject(new WicketError('UPSTREAM_AUTH_REQUIRED', 'Authentication required for github.')),
+    );
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+      logger,
+    });
+
+    const getIssueId = createCanonicalToolId('github', 'get_issue');
+    await expect(catalog.ensureVerified(getIssueId, new AbortController().signal)).rejects.toMatchObject({
+      code: 'UPSTREAM_AUTH_REQUIRED',
+    });
+
+    catalog.dispose();
+  });
+
+  it('keeps removed search-surface exposed tools quarantined with pinned definitions while deleting unexposed ones', () => {
+    const server = makeStdioServer('github');
+    const cache = new DefinitionCache({ cacheDir, hasher, logger });
+    cache.put(getIssueDef);
+    cache.put(createIssueDef);
+
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef, createIssueDef] },
+    });
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface({ mode: 'search', expose: ['github.get_issue'] }),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      cache,
+      logger,
+    });
+
+    expect(catalog.exposedEntries().map((e) => e.exposedName)).toEqual(['github__get_issue']);
+
+    // Both tools disappear from live snapshot
+    catalog.verifySnapshot(makeSnapshot('github', [], 1));
+
+    // Exposed tool remains on the constant search surface, quarantined with its pinned definition
+    const exposedAfter = catalog.exposedEntries();
+    expect(exposedAfter).toHaveLength(1);
+    expect(exposedAfter[0]?.exposedName).toBe('github__get_issue');
+    expect(exposedAfter[0]?.tool.state).toBe('quarantined');
+    expect(exposedAfter[0]?.tool.quarantineReason).toBe('changed');
+    expect(exposedAfter[0]?.tool.definition?.description).toBe(getIssueDef.description);
+
+    // Non-exposed removed tool is deleted and neither appears in search
+    expect(catalog.resolveCanonical('github.create_issue')).toBeUndefined();
+    expect(catalog.search('issue').tools).toEqual([]);
+  });
+
+  it('treats startup cache entries whose definition name mismatches the lockfile key as a cache miss', () => {
+    const server = makeStdioServer('github');
+    const cache = new DefinitionCache({ cacheDir, hasher, logger });
+    const otherToolHash = cache.put(createIssueDef);
+
+    // Lockfile maps tool key "get_issue" to the hash of "create_issue"
+    const pinStore = new FakePinStore({
+      github: {
+        launch: hasher.launch(server),
+        tools: new Map([
+          [
+            'get_issue',
+            {
+              definition: otherToolHash,
+              inputSchema: hasher.text(JSON.stringify(createIssueDef.inputSchema)),
+            },
+          ],
+        ]),
+      },
+    });
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      cache,
+      logger,
+    });
+
+    expect(catalog.resolveCanonical('github.get_issue')?.definition).toBeUndefined();
+    expect(catalog.search('Create a new GitHub issue').tools).toEqual([]);
+    expect(logger.lines.some((line) => line.level === 'warn' && line.message.includes('cache name mismatch'))).toBe(
+      true,
+    );
+  });
+
+  it('logs a warning when upstream instructions are added or removed relative to the lockfile', () => {
+    const server = makeStdioServer('github');
+
+    // Case 1: lockfile has no instructions, upstream adds instructions
+    const pinWithoutInstructions = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef] },
+    });
+    const loggerAdded = new FakeLogger();
+    const catalogAdded = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore: pinWithoutInstructions,
+      hasher,
+      schemaValidator,
+      policy,
+      logger: loggerAdded,
+    });
+    catalogAdded.verifySnapshot(
+      makeSnapshot('github', [getIssueDef], 1, { instructions: 'Newly added instructions.' }),
+    );
+    expect(
+      loggerAdded.lines.some((line) => line.level === 'warn' && line.message.includes('instructions changed')),
+    ).toBe(true);
+
+    // Case 2: lockfile pins instructions, upstream removes them
+    const pinWithInstructions = new FakePinStore({
+      github: {
+        launch: hasher.launch(server),
+        instructions: hasher.text('Pinned instructions.'),
+        tools: new Map([
+          [
+            'get_issue',
+            {
+              definition: hasher.definition(getIssueDef),
+              inputSchema: hasher.text(JSON.stringify(getIssueDef.inputSchema)),
+            },
+          ],
+        ]),
+      },
+    });
+    const loggerRemoved = new FakeLogger();
+    const catalogRemoved = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore: pinWithInstructions,
+      hasher,
+      schemaValidator,
+      policy,
+      logger: loggerRemoved,
+    });
+    catalogRemoved.verifySnapshot(makeSnapshot('github', [getIssueDef], 1));
+    expect(
+      loggerRemoved.lines.some((line) => line.level === 'warn' && line.message.includes('instructions changed')),
+    ).toBe(true);
+  });
+
+  it('snapshots onVisibleChange listeners before iterating and guards against throwing or unsubscribing listeners', () => {
+    const server = makeStdioServer('github');
+    const pinStore = FakePinStore.from(hasher, {
+      github: { launch: hasher.launch(server), tools: [getIssueDef, createIssueDef] },
+    });
+
+    const catalog = new WicketCatalog({
+      servers: new Map<string, ServerConfig>([['github', server]]),
+      surface: defaultSurface(),
+      lock: defaultLock(),
+      pinStore,
+      hasher,
+      schemaValidator,
+      policy,
+      logger,
+    });
+
+    const calls: string[] = [];
+    const unsubs: { self?: () => void; third?: () => void } = {};
+
+    unsubs.self = catalog.onVisibleChange(() => {
+      calls.push('first');
+      unsubs.self?.();
+      unsubs.third?.();
+      catalog.onVisibleChange(() => {
+        calls.push('added-mid-pass');
+      });
+      throw new Error('listener boom');
+    });
+
+    catalog.onVisibleChange(() => {
+      calls.push('second');
+    });
+
+    unsubs.third = catalog.onVisibleChange(() => {
+      calls.push('third');
+    });
+
+    // First visible change: first throws and unsubscribes itself & third and adds a new listener
+    catalog.verifySnapshot(makeSnapshot('github', [getIssueDef, createIssueDef], 1));
+    expect(calls).toEqual(['first', 'second']);
+    expect(
+      logger.lines.some((line) => line.level === 'warn' && line.message.includes('onVisibleChange listener threw')),
+    ).toBe(true);
+
+    // Second visible change: first and third stay unsubscribed, second and newly added listener run
+    calls.length = 0;
+    catalog.verifySnapshot(makeSnapshot('github', [getIssueDef, { ...createIssueDef, description: 'Drifted' }], 2));
+    expect(calls).toEqual(['second', 'added-mid-pass']);
+  });
 });

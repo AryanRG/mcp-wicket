@@ -26,7 +26,11 @@ const ALLOWED_TOOL_KEYS = new Set<string>([
 ]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function hasUnpairedSurrogate(text: string): boolean {
@@ -44,9 +48,9 @@ function hasUnpairedSurrogate(text: string): boolean {
 }
 
 /**
- * Deeply clones an arbitrary value into a strict plain JSON value while enforcing
- * a maximum nesting depth and rejecting non-JSON primitives, __proto__ keys,
- * and unpaired UTF-16 surrogates.
+ * Deeply clones an arbitrary value into a frozen strict plain JSON value while
+ * enforcing a maximum nesting depth and rejecting non-JSON primitives, __proto__
+ * keys, and unpaired UTF-16 surrogates.
  */
 function cloneStrictJson(
   value: unknown,
@@ -71,7 +75,7 @@ function cloneStrictJson(
       if (!child.ok) return { ok: false };
       out.push(child.value);
     }
-    return { ok: true, value: out };
+    return { ok: true, value: Object.freeze(out) };
   }
   if (isPlainRecord(value)) {
     const out: Record<string, Json> = {};
@@ -87,7 +91,7 @@ function cloneStrictJson(
         configurable: true,
       });
     }
-    return { ok: true, value: out };
+    return { ok: true, value: Object.freeze(out) };
   }
   return { ok: false };
 }
@@ -103,8 +107,9 @@ function cloneJsonObject(value: unknown): JsonObject | undefined {
  * Projects a raw upstream or cached tool object onto the exact six pinned fields:
  * `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations`.
  *
- * Returns undefined if required fields (`name`, `inputSchema`) are missing or invalid,
- * or if nested JSON values fail strict JSON validation or depth limits.
+ * Returns a deeply frozen ToolDefinition, or undefined if required fields
+ * (`name`, `inputSchema`) are missing or invalid, or if nested JSON values fail
+ * strict JSON validation or depth limits.
  */
 export function projectToolDefinition(raw: unknown): ToolDefinition | undefined {
   if (!isPlainRecord(raw)) return undefined;
@@ -136,14 +141,14 @@ export function projectToolDefinition(raw: unknown): ToolDefinition | undefined 
     if (annotations === undefined) return undefined;
   }
 
-  return {
+  return Object.freeze({
     name,
     ...(title !== undefined ? { title } : {}),
     ...(description !== undefined ? { description } : {}),
     inputSchema,
     ...(outputSchema !== undefined ? { outputSchema } : {}),
     ...(annotations !== undefined ? { annotations } : {}),
-  };
+  });
 }
 
 /** Returns true if an object contains any own enumerable property outside the six pinned fields. */
