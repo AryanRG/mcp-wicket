@@ -30,7 +30,8 @@ type CompiledHost =
 
 const hostCache = new WeakMap<UrlCheck, readonly CompiledHost[] | null>();
 
-function normalizeConfiguredHost(configured: string): CompiledHost | undefined {
+/** Shared by config loading and runtime checks, including canonical IP restrictions. */
+export function normalizeConfiguredHost(configured: string): string | undefined {
   if (
     configured === '' ||
     !withinInputLimit(configured) ||
@@ -64,15 +65,18 @@ function normalizeConfiguredHost(configured: string): CompiledHost | undefined {
     return undefined;
   }
   const parsed = url.hostname;
-  if (parsed === '' || (!parsed.startsWith('[') && parsed.split('.').includes(''))) return undefined;
+  if (parsed === '' || parsed.includes('*') || (!parsed.startsWith('[') && parsed.split('.').includes(''))) {
+    return undefined;
+  }
   const isIpv6 = parsed.startsWith('[') && parsed.endsWith(']');
   const isIpv4 = !isIpv6 && IPV4_CANONICAL.test(parsed);
   if (isIpv6 || isIpv4) {
     if (wildcard || parsed !== host) return undefined;
     if (isIpv6 && isEmbeddedIpv4Address(parsed)) return undefined;
-    return { wildcard: false, exact: parsed };
+    return parsed;
   }
-  return wildcard ? { wildcard: true, suffix: `.${parsed}` } : { wildcard: false, exact: parsed };
+  const normalized = wildcard ? `*.${parsed}` : parsed;
+  return withinInputLimit(normalized) ? normalized : undefined;
 }
 
 function compiledHostsFor(check: UrlCheck): readonly CompiledHost[] | undefined {
@@ -86,7 +90,11 @@ function compiledHostsFor(check: UrlCheck): readonly CompiledHost[] | undefined 
       hostCache.set(check, null);
       return undefined;
     }
-    compiled.push(normalized);
+    compiled.push(
+      normalized.startsWith('*.')
+        ? { wildcard: true, suffix: normalized.slice(1) }
+        : { wildcard: false, exact: normalized },
+    );
   }
   hostCache.set(check, compiled);
   return compiled;

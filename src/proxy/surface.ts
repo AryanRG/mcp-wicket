@@ -18,7 +18,7 @@ import { compareCodeUnits } from '../catalog/names.js';
 import type { ExposedToolEntry } from '../catalog/index.js';
 import type { ServerConfig, SurfaceConfig } from '../contracts/config.js';
 import type { WicketErrorCode } from '../contracts/errors.js';
-import type { CatalogTool, Json, JsonObject, ToolDefinition, UpstreamResult } from '../contracts/types.js';
+import type { Json, JsonObject, ToolDefinition, UpstreamResult } from '../contracts/types.js';
 import { getDirectMetaTools, getSearchMetaTools } from './meta-tools.js';
 
 export const WICKET_META_KEY = 'io.github.aryanrg/mcp-wicket';
@@ -26,6 +26,7 @@ export const MAX_WICKET_INSTRUCTIONS_CHARS = 999;
 
 export interface SurfaceCatalogView {
   exposedEntries(): readonly ExposedToolEntry[];
+  loadExposedDefinitions?(signal: AbortSignal): Promise<void>;
 }
 
 /**
@@ -176,46 +177,43 @@ function toExposedSdkTool(exposedName: string, definition: ToolDefinition): Tool
   };
 }
 
-function fallbackExposedTool(exposedName: string, tool: CatalogTool): Tool {
-  return {
-    name: exposedName,
-    description: `Tool ${tool.id} (definition loading).`,
-    inputSchema: { type: 'object' },
-  };
-}
-
 /**
  * Produces the client-facing tools/list array for either surface mode.
  *
- * In search mode, the tool array is captured once at construction and frozen
+ * In search mode, the tool array is captured on the first successful list and frozen
  * for the life of the process so provider prompt caches stay stable and
  * quarantined expose entries retain their pinned definitions (design 5.4).
  */
 export class SurfaceBuilder {
   private readonly mode: SurfaceConfig['mode'];
   private readonly catalog: SurfaceCatalogView;
-  private readonly constantSearchTools: readonly Tool[] | undefined;
+  private constantSearchTools: readonly Tool[] | undefined;
 
   constructor(surface: Pick<SurfaceConfig, 'mode'>, catalog: SurfaceCatalogView) {
     this.mode = surface.mode;
     this.catalog = catalog;
-
-    if (this.mode === 'search') {
-      const tools: Tool[] = [...getSearchMetaTools()];
-      for (const entry of this.catalog.exposedEntries()) {
-        const sdkTool =
-          entry.tool.definition !== undefined
-            ? toExposedSdkTool(entry.exposedName, entry.tool.definition)
-            : fallbackExposedTool(entry.exposedName, entry.tool);
-        tools.push(Object.freeze(sdkTool));
-      }
-      this.constantSearchTools = Object.freeze(tools);
-    }
   }
 
-  /** Returns the current tools/list array for this surface. */
+  /** Keep initialization fast and coalesce first-list requests with background discovery. */
+  async listToolsWhenReady(signal: AbortSignal): Promise<Tool[]> {
+    if (this.mode === 'search' && this.constantSearchTools === undefined) {
+      await this.catalog.loadExposedDefinitions?.(signal);
+      signal.throwIfAborted();
+    }
+    return this.listTools();
+  }
+
+  /** Synchronous projection for a prepared catalog or offline budget measurement. */
   listTools(): Tool[] {
-    if (this.constantSearchTools !== undefined) {
+    if (this.mode === 'search') {
+      if (this.constantSearchTools === undefined) {
+        const tools: Tool[] = [...getSearchMetaTools()];
+        for (const entry of this.catalog.exposedEntries()) {
+          if (entry.tool.definition === undefined) continue;
+          tools.push(Object.freeze(toExposedSdkTool(entry.exposedName, entry.tool.definition)));
+        }
+        this.constantSearchTools = Object.freeze(tools);
+      }
       return [...this.constantSearchTools];
     }
 

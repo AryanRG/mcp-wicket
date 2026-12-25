@@ -38,6 +38,7 @@ import {
   search,
   selectorMayMatchServer,
 } from '../policy/safe-regex.js';
+import { normalizeConfiguredHost } from '../policy/validators/url.js';
 import { expand, ExpansionError, parseTemplate } from './env.js';
 import type { Environment, Expansion } from './env.js';
 import { fileSchema, GRANT_OPERATORS } from './schema.js';
@@ -641,22 +642,6 @@ function templateUrlProblem(url: string): string | undefined {
   return urlProblem(parts.map((part) => (part.kind === 'text' ? part.text : 'x')).join(''));
 }
 
-/** Returns the host as the URL parser writes it, or undefined if it is not in an accepted form. */
-function normalizeHost(configured: string): string | undefined {
-  const wildcard = configured.startsWith('*.');
-  const host = wildcard ? configured.slice(2) : configured;
-  let parsed: string;
-  try {
-    parsed = new URL(`https://${host}/`).hostname;
-  } catch {
-    return undefined;
-  }
-  if (parsed === '' || parsed.split('.').includes('')) return undefined;
-  const isAddress = parsed.startsWith('[') || /^\d+\.\d+\.\d+\.\d+$/.test(parsed);
-  if (isAddress) return !wildcard && parsed === host ? parsed : undefined;
-  return wildcard ? `*.${parsed}` : parsed;
-}
-
 class Converter {
   readonly warnings: string[] = [];
   readonly configuredValues: ConfiguredValue[] = [];
@@ -1040,11 +1025,11 @@ class Converter {
       this.#checker.add(path, 'schemes, hosts or ports is needed');
     }
     const normalized = hosts?.map((host, index) => {
-      const result = normalizeHost(host);
+      const result = normalizeConfiguredHost(host);
       if (result === undefined) {
         this.#checker.add(
           [...path, 'hosts', index],
-          'not a usable host. Write IP addresses in their standard form, IPv6 in brackets, and no wildcard before an IP address',
+          'not a usable host. Use canonical IP addresses, brackets for IPv6, no embedded IPv4 and no wildcard before an IP address',
         );
       }
       return result ?? host;

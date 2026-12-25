@@ -118,10 +118,11 @@ describe('known-format detectors', () => {
   });
 
   it('does not false-positive on English prose with Bearer or Basic', () => {
-    const prose = 'The bearer certificate and Bearer Token explain Basic authentication for users.';
+    const prose = 'The bearer certificate and Bearer Token explain Basic authentication. Read the Bearer Certificate.';
     const { text, counts } = scanKnownFormats(prose);
     expect(counts.size).toBe(0);
     expect(text).toBe(prose);
+    expect(scanKnownFormats(`${fake.bearer()}.`).counts.get('bearer-token')).toBe(1);
   });
 
   it('gives specific provider tokens priority over generic bearer-token', () => {

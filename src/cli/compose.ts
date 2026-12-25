@@ -28,6 +28,7 @@ import type { FileAuditWriter, StatePathOptions } from '../audit/index.js';
 import { DefinitionCache, WicketCatalog } from '../catalog/index.js';
 import type { CommandIo } from '../contracts/cli.js';
 import type { ConfiguredValue, LoadedConfig, WicketConfig } from '../contracts/config.js';
+import type { WicketError } from '../contracts/errors.js';
 import type {
   AuditRecord,
   AuditWriter,
@@ -209,6 +210,7 @@ export interface ComposeServeOptions {
   readonly logger?: Logger;
   readonly paths?: ComposePathOverrides;
   readonly upstreamOptions?: UpstreamTimingOverrides;
+  readonly onConnectionFailure?: (serverId: string, error: WicketError) => void;
 }
 
 export interface ComposedServeRuntime {
@@ -353,10 +355,7 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
   }
 
   const hasher = createDefinitionHasher();
-  const schemaValidator = createSchemaValidator({
-    maxArrayItems: effectiveConfig.limits.maxArrayItems,
-    maxObjectKeys: effectiveConfig.limits.maxObjectKeys,
-  });
+  const schemaValidator = createSchemaValidator({ argumentLimits: effectiveConfig.limits });
 
   const pathInspector = createFsPathInspector();
   const sqlParser: SqlWorkerParser = createSqlWorkerParser({
@@ -391,7 +390,7 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
     logger,
   });
 
-  // Closed-over reference so UpstreamManager's onVerify forwards snapshots to WicketCatalog.
+  // Verify while the connection is still blocked. The catalog recognizes the returned snapshot.
   const catalogRef: { current: WicketCatalog | undefined } = { current: undefined };
 
   const upstreamManager = new UpstreamManager({
@@ -437,6 +436,7 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
     cache: definitionCache,
     upstream: upstreamManager,
     logger,
+    ...(options.onConnectionFailure !== undefined ? { onConnectionFailure: options.onConnectionFailure } : {}),
   });
   catalogRef.current = catalog;
 
@@ -577,10 +577,7 @@ export function composeLockRuntime(options: ComposeLockOptions): ComposedLockRun
   ownedLogger?.attachRedactor(redactor);
 
   const hasher = createDefinitionHasher();
-  const schemaValidator = createSchemaValidator({
-    maxArrayItems: loaded.config.limits.maxArrayItems,
-    maxObjectKeys: loaded.config.limits.maxObjectKeys,
-  });
+  const schemaValidator = createSchemaValidator({ argumentLimits: loaded.config.limits });
 
   const definitionCache = new DefinitionCache({
     cacheDir: paths.cacheDir,

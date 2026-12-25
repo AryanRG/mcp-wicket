@@ -144,21 +144,25 @@ interface CandidateEntry {
 }
 
 /**
- * Assigns deterministic exposed names for a set of locked canonical tool IDs (design 5.3).
+ * Assigns deterministic names, optionally reserving an earlier assignment
+ * so live discoveries cannot rename locked tools (design 5.3).
  *
  * Rules:
  * - Dots in the tool name are replaced with "_".
  * - Maximum exposed name length is 50 characters.
- * - Collisions are computed over the sorted locked canonical IDs only.
+ * - Each batch is sorted independently, with locked names assigned first.
  * - If a name was changed (dots replaced), shortened (>50 chars), or collides
  *   with another locked entry, it becomes "<first 41 chars>_<8 hex chars of SHA-256(id)>".
  * - Reserved "wicket_" names are never produced.
  */
-export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[]): ExposedNameAssignment {
+export function assignExposedNames(
+  canonicalIds: readonly CanonicalToolId[],
+  reserved?: ExposedNameAssignment,
+): ExposedNameAssignment {
   const uniqueValid: CanonicalToolId[] = [];
   const seen = new Set<string>();
-  for (const id of lockedCanonicalIds) {
-    if (seen.has(id)) continue;
+  for (const id of canonicalIds) {
+    if (seen.has(id) || reserved?.canonicalToExposed.has(id)) continue;
     if (parseCanonicalToolId(id) === undefined) continue;
     seen.add(id);
     uniqueValid.push(id);
@@ -209,7 +213,7 @@ export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[
   // literally named to match another tool's hashed exposed name, or a hash prefix clash).
   const candidateById = new Map<CanonicalToolId, CandidateEntry>(candidates.map((c) => [c.id, c]));
   const secondaryCollisions: { baseName: string; canonicalIds: CanonicalToolId[] }[] = [];
-  const claimedNames = new Set<string>();
+  const claimedNames = new Set<string>(reserved?.exposedToCanonical.keys());
 
   for (const [name, owners] of usedBy) {
     if (owners.length === 1) {
@@ -218,8 +222,12 @@ export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[
   }
 
   for (const [name, owners] of usedBy) {
-    if (owners.length <= 1) continue;
-    secondaryCollisions.push({ baseName: name, canonicalIds: [...owners] });
+    const lockedOwner = reserved?.exposedToCanonical.get(name);
+    if (owners.length <= 1 && lockedOwner === undefined) continue;
+    secondaryCollisions.push({
+      baseName: name,
+      canonicalIds: lockedOwner === undefined ? [...owners] : [lockedOwner, ...owners],
+    });
     for (const id of owners) {
       const entry = candidateById.get(id);
       if (entry === undefined) continue;
@@ -234,8 +242,8 @@ export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[
     }
   }
 
-  const canonicalToExposed = new Map<CanonicalToolId, string>();
-  const exposedToCanonical = new Map<string, CanonicalToolId>();
+  const canonicalToExposed = new Map<CanonicalToolId, string>(reserved?.canonicalToExposed);
+  const exposedToCanonical = new Map<string, CanonicalToolId>(reserved?.exposedToCanonical);
 
   for (const id of uniqueValid) {
     const exposed = assigned.get(id);
@@ -244,7 +252,7 @@ export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[
     exposedToCanonical.set(exposed, id);
   }
 
-  const collisions: NameCollisionDiagnostic[] = [];
+  const collisions: NameCollisionDiagnostic[] = [...(reserved?.collisions ?? [])];
   const recordedGroups = new Set<string>();
 
   for (const [baseName, group] of baseGroups) {
@@ -279,7 +287,7 @@ export function assignExposedNames(lockedCanonicalIds: readonly CanonicalToolId[
 /**
  * Builds the exact surface-scoped exposed-name lookup map (design 5.4).
  *
- * - In "direct" mode, every locked tool with an assigned exposed name is present.
+ * - In "direct" mode, every tool with an assigned exposed name is present.
  * - In "search" mode, only tools explicitly listed by exact canonical ID in
  *   `surface.expose` are present. Unexposed tools cannot be resolved by guessing
  *   their exposed name.

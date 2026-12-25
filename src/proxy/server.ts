@@ -27,7 +27,7 @@ import type {
 } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 
-import type { ExposedToolEntry, QuarantinedToolInfo, DescribeResult } from '../catalog/index.js';
+import type { QuarantinedToolInfo, DescribeResult } from '../catalog/index.js';
 import type { SearchQueryOptions, SearchResult } from '../catalog/search.js';
 import type { ConfirmConfig, ServerConfig, SurfaceConfig } from '../contracts/config.js';
 import type { ConfirmStateSigner } from '../contracts/confirm.js';
@@ -55,12 +55,12 @@ import {
   formatUpstreamResult,
   supportsToolListChanged,
 } from './surface.js';
+import type { SurfaceCatalogView } from './surface.js';
 
 export const DEFAULT_CONFIRM_MAX_ROUNDS = 4;
 
 /** Narrow read-only catalog interface satisfied directly by WicketCatalog. */
-export interface ProxyCatalog extends Catalog {
-  exposedEntries(): readonly ExposedToolEntry[];
+export interface ProxyCatalog extends Catalog, SurfaceCatalogView {
   search(query: string, options?: Pick<SearchQueryOptions, 'server' | 'limit'>): SearchResult;
   describe(ids: readonly string[]): DescribeResult;
   quarantinedTools(): readonly QuarantinedToolInfo[];
@@ -259,8 +259,8 @@ export function createWicketServerFactory(
       hooks?.onServerClosed?.(server, era);
     };
 
-    server.setRequestHandler('tools/list', () => ({
-      tools: surface.listTools(),
+    server.setRequestHandler('tools/list', async (_request, serverCtx) => ({
+      tools: await surface.listToolsWhenReady(serverCtx.mcpReq.signal),
     }));
 
     const executeThroughPipeline = async (

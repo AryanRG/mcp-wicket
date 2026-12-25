@@ -91,6 +91,10 @@ export interface UpstreamStatus {
   readonly era?: 'modern' | 'legacy';
   readonly staleLegacyVerdict: boolean;
   readonly reason?: UpstreamFailureReason;
+  /** Remaining backoff or circuit cooldown. Absent for permanent authentication failures. */
+  readonly retryAfterMs?: number;
+  /** A background refresh must not postpone the expired idle deadline. */
+  readonly idleShutdownPending?: boolean;
   readonly capabilities?: OfferedCapabilities;
   readonly droppedNonJsonLines: number;
 }
@@ -272,6 +276,8 @@ export class UpstreamConnection {
   private refreshPromise: Promise<UpstreamSnapshot> | undefined;
   private closePromise: Promise<void> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private idleExpiredDuringRefresh = false;
+  private callsWaitingForRefresh = 0;
   private inFlightCalls = 0;
 
   private failureTimestamps: number[] = [];
@@ -318,6 +324,12 @@ export class UpstreamConnection {
   }
 
   status(): UpstreamStatus {
+    const retryAt =
+      this._state === 'backoff'
+        ? this.backoffUntil
+        : this._state === 'failed' && this._reason === 'circuit_open'
+          ? this.circuitOpenUntil
+          : undefined;
     const dropped =
       this.transport instanceof WicketStdioTransport ? this.transport.droppedNonJsonLines : this._lastDroppedLines;
     return {
@@ -327,6 +339,8 @@ export class UpstreamConnection {
       ...(this._era !== undefined ? { era: this._era } : {}),
       staleLegacyVerdict: this._staleLegacyVerdict,
       ...(this._reason !== undefined ? { reason: this._reason } : {}),
+      ...(retryAt !== undefined ? { retryAfterMs: Math.max(0, retryAt - this.now()) } : {}),
+      ...(this.idleShutdownPending ? { idleShutdownPending: true } : {}),
       ...(this._capabilities !== undefined ? { capabilities: this._capabilities } : {}),
       droppedNonJsonLines: dropped,
     };
@@ -419,6 +433,7 @@ export class UpstreamConnection {
         this._lastSnapshot = snapshot;
         if (this._state === 'verifying') {
           this._state = 'ready';
+          this.resumeIdleShutdown();
         }
         return snapshot;
       } catch (error) {
@@ -460,9 +475,15 @@ export class UpstreamConnection {
       readonly onProgress?: (p: ProgressUpdate) => void;
     },
   ): Promise<UpstreamResult> {
-    // Wait for any in-flight verification refresh before checking pin generation.
+    // A queued call must get a chance to check its pin before idle shutdown.
     if (this.refreshPromise !== undefined) {
-      await this.refreshPromise;
+      this.callsWaitingForRefresh += 1;
+      try {
+        await this.refreshPromise;
+      } finally {
+        this.callsWaitingForRefresh -= 1;
+        this.resumeIdleShutdown();
+      }
     }
 
     if (
@@ -550,7 +571,7 @@ export class UpstreamConnection {
       );
     } finally {
       this.inFlightCalls -= 1;
-      if (this.inFlightCalls === 0 && this._state === 'ready') {
+      if (this.inFlightCalls === 0) {
         this.scheduleIdleTimer();
       }
     }
@@ -802,10 +823,6 @@ export class UpstreamConnection {
     this._era = verdict.kind;
     this._staleLegacyVerdict = staleLegacy;
     this._capabilities = capabilities;
-    this.consecutiveFailures = 0;
-    this.failureTimestamps = [];
-    this.backoffUntil = 0;
-    this.circuitOpenUntil = 0;
 
     const snapshot: UpstreamSnapshot = {
       serverId: this.serverId,
@@ -844,6 +861,10 @@ export class UpstreamConnection {
     watcher.start();
 
     if (this._state === 'verifying') {
+      // Reset connection backoff only. Runtime crashes still count in the rolling failure window.
+      this.consecutiveFailures = 0;
+      this.backoffUntil = 0;
+      this.circuitOpenUntil = 0;
       this._state = 'ready';
       this.scheduleIdleTimer();
     }
@@ -1100,19 +1121,45 @@ export class UpstreamConnection {
     this.backoffUntil = now + delayMs;
   }
 
+  private get idleShutdownPending(): boolean {
+    return (
+      this.idleExpiredDuringRefresh &&
+      this._state === 'ready' &&
+      this.callsWaitingForRefresh === 0 &&
+      this.inFlightCalls === 0
+    );
+  }
+
+  private resumeIdleShutdown(): void {
+    if (!this.idleShutdownPending || this.idleTimer !== undefined) return;
+    // Keep the expired flag visible to queued polls until a real call clears
+    // it or the idle check runs after the waiting calls resume.
+    this.armIdleTimer(0);
+  }
+
   private scheduleIdleTimer(): void {
+    if (this._state !== 'ready' && this._state !== 'verifying') return;
     this.clearIdleTimer();
     const idleTimeoutMs = this.options.config.idleTimeoutMs;
     if (idleTimeoutMs === null || idleTimeoutMs <= 0) return;
+    this.armIdleTimer(idleTimeoutMs);
+  }
+
+  private armIdleTimer(delayMs: number): void {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      if (this.inFlightCalls > 0 || this._state !== 'ready') return;
+      if (this.inFlightCalls > 0) return;
+      if (this._state === 'verifying') {
+        this.idleExpiredDuringRefresh = true;
+        return;
+      }
       void this.shutdownForIdle();
-    }, idleTimeoutMs);
+    }, delayMs);
     this.idleTimer.unref();
   }
 
   private clearIdleTimer(): void {
+    this.idleExpiredDuringRefresh = false;
     if (this.idleTimer !== undefined) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
@@ -1120,7 +1167,7 @@ export class UpstreamConnection {
   }
 
   private async shutdownForIdle(): Promise<void> {
-    if (this._state !== 'ready' || this.inFlightCalls > 0) return;
+    if (this._state !== 'ready' || this.inFlightCalls > 0 || this.callsWaitingForRefresh > 0) return;
     this._state = 'idle';
     await this.teardownActiveTransport();
   }

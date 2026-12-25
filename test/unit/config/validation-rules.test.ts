@@ -362,9 +362,7 @@ describe('conditions', () => {
 
   it.each(['deny', 'confirm'])('rejects fs_path and sql in a %s rule and shows a require rule', async (effect) => {
     const [path] = await issues(when('{ path: a, fs_path: { within: [/a] } }', effect));
-    expect(path).toMatch(
-      new RegExp(`^4:16 rules\\[0\\]\\.when\\[0\\]\\.fs_path fs_path cannot be used in a ${effect}`),
-    );
+    expect(path?.startsWith(`4:16 rules[0].when[0].fs_path fs_path cannot be used in a ${effect}`)).toBe(true);
     expect(path).toContain('effect: require');
     expect(path).toContain('exclude_globs');
     const [sql] = await issues(when('{ path: a, sql: { dialect: postgres, mode: read_only } }', effect));
@@ -452,6 +450,12 @@ describe('url', () => {
     expect((await files.load(url('schemes: [file, git+ssh]', 'deny'))).config.rules).toHaveLength(1);
     // The parsed scheme is always in lowercase, so this entry would never match.
     expect(await issues(url('schemes: [FILE]', 'deny'))).toHaveLength(1);
+  });
+
+  it('rejects an unsupported embedded IPv4 host alongside a usable host at load time', async () => {
+    const error = await files.fail(url('hosts: [api.example.com, "[::ffff:7f00:1]"]'));
+    expect(error.issues.map((issue) => issue.path)).toEqual(['rules[0].when[0].url.hosts[1]']);
+    expect(error.message).not.toContain('7f00');
   });
 
   it.each([
