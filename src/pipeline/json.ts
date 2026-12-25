@@ -80,7 +80,7 @@ function safeReadProperty(obj: Record<string, unknown>, key: string): unknown {
 
 function safeHasIndex(arr: readonly unknown[], index: number): boolean {
   try {
-    return index in arr;
+    return Object.hasOwn(arr, index);
   } catch {
     throw new JsonLimitError('read_error', 'argument array element could not be inspected');
   }

@@ -96,6 +96,18 @@ describe('sanitizeAndFreezeArgs (steps 1 and 2)', () => {
     sparse[2] = 3;
     expect(() => sanitizeAndFreezeArgs({ a: sparse })).toThrow(/sparse/);
 
+    Object.defineProperty(Array.prototype, 1, {
+      value: 'polluted',
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+    try {
+      expect(() => sanitizeAndFreezeArgs({ a: sparse })).toThrow(/sparse/);
+    } finally {
+      delete (Array.prototype as unknown as Record<number, unknown>)[1];
+    }
+
     const cyclic: Record<string, unknown> = {};
     cyclic['self'] = cyclic;
     expect(() => sanitizeAndFreezeArgs(cyclic)).toThrow(/circular/);

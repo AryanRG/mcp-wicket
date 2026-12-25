@@ -64,7 +64,9 @@ import { createNonceStore } from './nonces.js';
 import type { NonceStore } from './nonces.js';
 import { createSessionApprovals, isCoveredBySessionApprovals } from './session-approvals.js';
 
-export type PipelineConfig = Pick<WicketConfig, 'limits' | 'secrets' | 'confirm' | 'audit' | 'defaults'>;
+export type PipelineConfig = Pick<WicketConfig, 'limits' | 'secrets' | 'confirm' | 'audit' | 'defaults'> & {
+  readonly lock?: Pick<WicketConfig['lock'], 'onChange'>;
+};
 
 export interface CallPipelineOptions {
   readonly config: PipelineConfig;
@@ -175,7 +177,10 @@ function mergeRedactionCounts(...lists: readonly (readonly RedactionCount[])[]):
  */
 function coerceSafeErrorData(data: unknown): Json | undefined {
   if (data === undefined) return undefined;
-  if (data === null || typeof data === 'boolean' || typeof data === 'string') return data;
+  if (typeof data === 'string') {
+    return Buffer.byteLength(data, 'utf8') <= MAX_ERROR_DATA_SCAN_BYTES ? data : undefined;
+  }
+  if (data === null || typeof data === 'boolean') return data;
   if (typeof data === 'number') return Number.isFinite(data) ? (Object.is(data, -0) ? 0 : data) : undefined;
   if (typeof data !== 'object') return undefined;
 
@@ -746,9 +751,9 @@ class CallPipelineImpl implements ManagedCallPipeline {
     const postVerifyTool = this.#catalog.resolveCanonical(tool.id);
     if (
       postVerifyTool === undefined ||
-      postVerifyTool.state === 'quarantined' ||
+      postVerifyTool.state !== 'available' ||
+      postVerifyTool.id !== tool.id ||
       livePin.tool !== tool.id ||
-      livePin.definitionHash !== tool.definitionHash ||
       postVerifyTool.definitionHash !== livePin.definitionHash
     ) {
       return this.#refuseEarly(
@@ -764,10 +769,81 @@ class CallPipelineImpl implements ManagedCallPipeline {
       );
     }
 
+    if (livePin.definitionHash !== tool.definitionHash) {
+      const lockOnChange = this.#config.lock?.onChange ?? 'block';
+      if (lockOnChange !== 'warn' || postVerifyTool.definition === undefined) {
+        return this.#refuseEarly(
+          receipt,
+          'TOOL_QUARANTINED',
+          'Blocked by mcp-wicket (TOOL_QUARANTINED): Tool definition changed or was quarantined.',
+          tool.id,
+          'pin',
+          req,
+          evalMs,
+          frozenArgs,
+          tool.definitionHash,
+        );
+      }
+
+      let liveRecomputedHash: string;
+      try {
+        liveRecomputedHash = this.#hasher.definition(postVerifyTool.definition);
+      } catch {
+        return this.#refuseEarly(
+          receipt,
+          'TOOL_QUARANTINED',
+          'Blocked by mcp-wicket (TOOL_QUARANTINED): Live tool definition could not be hashed.',
+          tool.id,
+          'pin',
+          req,
+          evalMs,
+          frozenArgs,
+          livePin.definitionHash,
+        );
+      }
+      if (liveRecomputedHash !== livePin.definitionHash) {
+        return this.#refuseEarly(
+          receipt,
+          'TOOL_QUARANTINED',
+          'Blocked by mcp-wicket (TOOL_QUARANTINED): Live tool definition hash does not match pin.',
+          tool.id,
+          'pin',
+          req,
+          evalMs,
+          frozenArgs,
+          livePin.definitionHash,
+        );
+      }
+
+      const liveSchemaCheck = this.#schemaValidator.validateInput(postVerifyTool, frozenArgs);
+      if (!liveSchemaCheck.ok) {
+        return this.#refuseEarly(
+          receipt,
+          'INVALID_ARGUMENTS',
+          `Blocked by mcp-wicket (INVALID_ARGUMENTS): ${escapeForTerminal(liveSchemaCheck.message)}`,
+          tool.id,
+          'schema',
+          req,
+          evalMs,
+          frozenArgs,
+          livePin.definitionHash,
+        );
+      }
+
+      this.#logger?.log('warn', 'Tool definition changed under lock.on_change=warn', {
+        receipt,
+        tool: tool.id,
+        previousDefinition: tool.definitionHash,
+        liveDefinition: livePin.definitionHash,
+      });
+      tool = postVerifyTool;
+    }
+
     // -------------------------------------------------------------------------
     // Step 9 (Confirm)
     // -------------------------------------------------------------------------
     let confirmOutcome: ConfirmOutcomeCode | undefined;
+    let rememberSessionAfterAudit: { readonly key: SessionKey; readonly rules: readonly string[] } | undefined;
 
     if (effective.decision === 'confirm') {
       const confirmRules = effective.confirmRules;
@@ -912,7 +988,7 @@ class CallPipelineImpl implements ManagedCallPipeline {
         } else {
           // Approved!
           if (evaluation.rememberSession) {
-            this.#sessionApprovals.remember(sessionKey, confirmRuleIds);
+            rememberSessionAfterAudit = { key: sessionKey, rules: confirmRuleIds };
           }
           confirmOutcome = evaluation.auditCode;
         }
@@ -922,8 +998,9 @@ class CallPipelineImpl implements ManagedCallPipeline {
     // -------------------------------------------------------------------------
     // Step 10 (Decision receipt) - failure denies with AUDIT_UNAVAILABLE and NEVER forwards
     // -------------------------------------------------------------------------
-    const auditArgs = this.#prepareAuditArgs(frozenArgs);
+    let decisionAuditWritten = false;
     try {
+      const auditArgs = this.#prepareAuditArgs(frozenArgs);
       const argsDigest = await this.#computeAuditArgsDigest(frozenArgs);
       const decisionRecord = buildDecisionRecord({
         receipt,
@@ -942,6 +1019,7 @@ class CallPipelineImpl implements ManagedCallPipeline {
         evalMs,
       });
       await this.#audit.write(decisionRecord);
+      decisionAuditWritten = true;
     } catch {
       this.#logger?.log('error', 'Failed to write decision audit receipt', { receipt, tool: tool.id });
       if (this.#config.audit.onFailure === 'deny') {
@@ -952,6 +1030,10 @@ class CallPipelineImpl implements ManagedCallPipeline {
           receipt,
         };
       }
+    }
+
+    if (decisionAuditWritten && rememberSessionAfterAudit !== undefined) {
+      this.#sessionApprovals.remember(rememberSessionAfterAudit.key, rememberSessionAfterAudit.rules);
     }
 
     // -------------------------------------------------------------------------
@@ -1263,7 +1345,9 @@ class CallPipelineImpl implements ManagedCallPipeline {
 
         const safeText = escapeControlAndInvisible(redactedErr.value.message, { preserveNewlinesAndTabs: false });
         const dataSuffix =
-          redactedErr.value.data === undefined ? '' : ` Data: ${JSON.stringify(redactedErr.value.data)}`;
+          redactedErr.value.data === undefined
+            ? ''
+            : ` Data: ${escapeControlAndInvisible(JSON.stringify(redactedErr.value.data), { preserveNewlinesAndTabs: false })}`;
         const message = `Upstream tool error (UPSTREAM_ERROR; the action may have already happened): ${safeText}${dataSuffix}`;
 
         await this.#writeOutcomeBestEffort(

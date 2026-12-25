@@ -13,7 +13,7 @@ import type {
   UpstreamResult,
 } from '../../../src/contracts/types.ts';
 import { createDefinitionHasher, createSchemaValidator } from '../../../src/integrity/index.ts';
-import { createCallPipeline } from '../../../src/pipeline/index.ts';
+import { createCallPipeline, createSessionApprovals } from '../../../src/pipeline/index.ts';
 import type { ManagedCallPipeline } from '../../../src/pipeline/index.ts';
 import { createPolicyEngine } from '../../../src/policy/index.ts';
 import { createRedactor } from '../../../src/redaction/index.ts';
@@ -971,5 +971,367 @@ describe('CallPipeline 13-step execution', () => {
     const first = await firstPromise;
     expect(first.kind).toBe('result');
     expect(upstream.calls).toHaveLength(1);
+  });
+
+  it('does not populate SessionApprovals when Step 10 audit.write fails on an allow_session reply', async () => {
+    const tool = pinnedTool('github.push');
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() =>
+      policyResult('confirm', {
+        decidingRules: ['confirm-writes'],
+        confirmRules: [{ id: 'confirm-writes', remember: 'session' }],
+      }),
+    );
+    const audit = new FakeAuditWriter();
+    const sessionApprovals = createSessionApprovals();
+
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig(),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: createRedactor(),
+        audit,
+        sessionApprovals,
+      }),
+    );
+
+    const first = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'deploy' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(first.kind).toBe('needs_confirmation');
+    if (first.kind !== 'needs_confirmation') return;
+
+    // Fail Step 10 decision receipt write on re-entry with allow_session.
+    audit.failNext(1);
+    const second = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'deploy' },
+      connection: { transport: 'stdio', canConfirm: true },
+      confirmation: { state: first.prompt.state as VerifiedConfirmState, answer: 'allow_session' },
+      signal: new AbortController().signal,
+    });
+
+    expect(second.kind).toBe('refused');
+    if (second.kind === 'refused') expect(second.code).toBe('AUDIT_UNAVAILABLE');
+    expect(upstream.calls).toHaveLength(0);
+    expect(sessionApprovals.size).toBe(0);
+    expect(
+      sessionApprovals.coversAll({ tool: tool.id, definitionHash: tool.definitionHash, policyHash: policy.hash }, [
+        'confirm-writes',
+      ]),
+    ).toBe(false);
+
+    // Subsequent call must still ask for confirmation rather than reusing an unaudited session approval.
+    const third = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'deploy' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(third.kind).toBe('needs_confirmation');
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('returns AUDIT_UNAVAILABLE when audit argument preparation throws in Step 10', async () => {
+    const tool = pinnedTool('github.get_issue');
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-read'] }));
+    const realRedactor = createRedactor();
+    const throwingArgsRedactor: Redactor = {
+      text: (v) => realRedactor.text(v),
+      args: () => {
+        throw new Error('redactor args crash');
+      },
+      result: (t, v) => realRedactor.result(t, v),
+      progress: (t, v) => realRedactor.progress(t, v),
+      error: (t, v) => realRedactor.error(t, v),
+      findInArgs: (v) => realRedactor.findInArgs(v),
+    };
+
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig(),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: throwingArgsRedactor,
+        audit: new FakeAuditWriter(),
+      }),
+    );
+
+    const res = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'hello' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+
+    expect(res.kind).toBe('refused');
+    if (res.kind === 'refused') expect(res.code).toBe('AUDIT_UNAVAILABLE');
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('handles lock.on_change=warn live drift on first call, validates against drifted schema, and still blocks Step 11 drift', async () => {
+    const cachedTool = pinnedTool('dev.query', {
+      description: 'v1 cached definition',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    });
+    const liveValidTool = pinnedTool('dev.query', {
+      description: 'v2 live definition during server development',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    });
+    const liveStrictTool = pinnedTool('dev.query', {
+      description: 'v3 live definition requiring integer q',
+      inputSchema: { type: 'object', properties: { q: { type: 'integer' } }, required: ['q'] },
+    });
+    expect(liveValidTool.definitionHash).not.toBe(cachedTool.definitionHash);
+    expect(liveStrictTool.definitionHash).not.toBe(cachedTool.definitionHash);
+
+    const makeDriftingCatalog = (initial: CatalogTool, onFirstVerify: CatalogTool, onSecondVerify?: CatalogTool) => {
+      const base = new FakeCatalog([initial]);
+      let verifyCount = 0;
+      const wrapped: Catalog = {
+        resolveExposed: (n) => base.resolveExposed(n),
+        resolveCanonical: (id) => base.resolveCanonical(id),
+        list: () => base.list(),
+        onVisibleChange: (l) => base.onVisibleChange(l),
+        async ensureVerified(id: CanonicalToolId, signal: AbortSignal): Promise<VerifiedPin> {
+          verifyCount += 1;
+          if (verifyCount === 1) {
+            base.add(onFirstVerify);
+          } else if (verifyCount === 2 && onSecondVerify !== undefined) {
+            base.add(onSecondVerify);
+          }
+          return base.ensureVerified(id, signal);
+        },
+      };
+      return { base, wrapped };
+    };
+
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-dev'] }));
+
+    // 1. Valid live drift under lock.onChange='warn' succeeds on the first call and records live definition hash.
+    const driftOk = makeDriftingCatalog(cachedTool, liveValidTool);
+    const upstreamOk = new FakeUpstreamCaller(() => driftOk.base.generation);
+    let forwardedTool: CatalogTool | undefined;
+    upstreamOk.respondWith((t) => {
+      forwardedTool = t;
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+    const auditOk = new FakeAuditWriter();
+    const warnPipeline = track(
+      createCallPipeline({
+        config: makeConfig({
+          unsafe: true,
+          lock: { file: 'wicket.lock.json', required: true, onChange: 'warn', refreshMs: 300_000 },
+        }),
+        catalog: driftOk.wrapped,
+        upstream: upstreamOk,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: createRedactor(),
+        audit: auditOk,
+      }),
+    );
+
+    const okRes = await warnPipeline.execute({
+      target: { kind: 'canonical', id: cachedTool.id },
+      args: { q: 'hello' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(okRes.kind).toBe('result');
+    expect(upstreamOk.calls).toHaveLength(1);
+    expect(forwardedTool?.definitionHash).toBe(liveValidTool.definitionHash);
+    expect(upstreamOk.calls[0]?.pin.definitionHash).toBe(liveValidTool.definitionHash);
+    expect(auditOk.records[0]?.['definition']).toBe(liveValidTool.definitionHash);
+
+    // 2. Same live drift under default lock.onChange='block' is refused with TOOL_QUARANTINED.
+    const driftBlocked = makeDriftingCatalog(cachedTool, liveValidTool);
+    const upstreamBlocked = new FakeUpstreamCaller(() => driftBlocked.base.generation);
+    const blockPipeline = track(
+      createCallPipeline({
+        config: makeConfig(),
+        catalog: driftBlocked.wrapped,
+        upstream: upstreamBlocked,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: createRedactor(),
+        audit: new FakeAuditWriter(),
+      }),
+    );
+    const blockedRes = await blockPipeline.execute({
+      target: { kind: 'canonical', id: cachedTool.id },
+      args: { q: 'hello' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(blockedRes.kind).toBe('refused');
+    if (blockedRes.kind === 'refused') expect(blockedRes.code).toBe('TOOL_QUARANTINED');
+    expect(upstreamBlocked.calls).toHaveLength(0);
+
+    // 3. Drifted live definition whose input schema rejects the args returns INVALID_ARGUMENTS under warn.
+    const driftBadSchema = makeDriftingCatalog(cachedTool, liveStrictTool);
+    const upstreamBadSchema = new FakeUpstreamCaller(() => driftBadSchema.base.generation);
+    const badSchemaPipeline = track(
+      createCallPipeline({
+        config: makeConfig({
+          unsafe: true,
+          lock: { file: 'wicket.lock.json', required: true, onChange: 'warn', refreshMs: 300_000 },
+        }),
+        catalog: driftBadSchema.wrapped,
+        upstream: upstreamBadSchema,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: createRedactor(),
+        audit: new FakeAuditWriter(),
+      }),
+    );
+    const badSchemaRes = await badSchemaPipeline.execute({
+      target: { kind: 'canonical', id: cachedTool.id },
+      args: { q: 'not-an-integer' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(badSchemaRes.kind).toBe('refused');
+    if (badSchemaRes.kind === 'refused') expect(badSchemaRes.code).toBe('INVALID_ARGUMENTS');
+    expect(upstreamBadSchema.calls).toHaveLength(0);
+
+    // 4. Step 11 drift (between Step 8 and Step 11) STILL refuses with TOOL_QUARANTINED even under warn.
+    const driftStep11 = makeDriftingCatalog(cachedTool, liveValidTool, liveStrictTool);
+    const upstreamStep11 = new FakeUpstreamCaller(() => driftStep11.base.generation);
+    const step11Pipeline = track(
+      createCallPipeline({
+        config: makeConfig({
+          unsafe: true,
+          lock: { file: 'wicket.lock.json', required: true, onChange: 'warn', refreshMs: 300_000 },
+        }),
+        catalog: driftStep11.wrapped,
+        upstream: upstreamStep11,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: createRedactor(),
+        audit: new FakeAuditWriter(),
+      }),
+    );
+    const step11Res = await step11Pipeline.execute({
+      target: { kind: 'canonical', id: cachedTool.id },
+      args: { q: 'hello' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(step11Res.kind).toBe('refused');
+    if (step11Res.kind === 'refused') expect(step11Res.code).toBe('TOOL_QUARANTINED');
+    expect(upstreamStep11.calls).toHaveLength(0);
+  });
+
+  it('drops oversized string UPSTREAM_ERROR data before redactor scan and escapes bidi/invisible Unicode in dataSuffix', async () => {
+    const tool = pinnedTool('api.fail');
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-api'] }));
+
+    const realRedactor = createRedactor();
+    const seenErrorInputs: Array<{ message: string; data?: unknown }> = [];
+    const spyRedactor: Redactor = {
+      text: (v) => realRedactor.text(v),
+      args: (v) => realRedactor.args(v),
+      result: (t, v) => realRedactor.result(t, v),
+      progress: (t, v) => realRedactor.progress(t, v),
+      error: (t, v) => {
+        seenErrorInputs.push(v);
+        return realRedactor.error(t, v);
+      },
+      findInArgs: (v) => realRedactor.findInArgs(v),
+    };
+
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig(),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor: spyRedactor,
+        audit: new FakeAuditWriter(),
+      }),
+    );
+
+    // 1. Oversized string data (> 64 KiB) must be dropped before redactor.error scans it.
+    upstream.failWith(
+      new WicketError('UPSTREAM_ERROR', 'raw', {
+        message: 'request failed',
+        data: 'x'.repeat(65 * 1024),
+      }),
+    );
+    const oversizedRes = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: '1' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(oversizedRes.kind).toBe('refused');
+    if (oversizedRes.kind === 'refused') {
+      expect(oversizedRes.code).toBe('UPSTREAM_ERROR');
+      expect(oversizedRes.message).not.toContain('Data:');
+    }
+    expect(seenErrorInputs).toHaveLength(1);
+    expect(seenErrorInputs[0]?.data).toBeUndefined();
+
+    // 2. Bidi override (U+202E) and zero-width space (U+200B) in object and string error data must be escaped.
+    upstream.failWith(
+      new WicketError('UPSTREAM_ERROR', 'raw', {
+        message: 'bad input',
+        data: { detail: 'safe\u202Eevil\u200Btext' },
+      }),
+    );
+    const unicodeObjRes = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: '2' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(unicodeObjRes.kind).toBe('refused');
+    if (unicodeObjRes.kind === 'refused') {
+      expect(unicodeObjRes.code).toBe('UPSTREAM_ERROR');
+      expect(unicodeObjRes.message).not.toContain('\u202E');
+      expect(unicodeObjRes.message).not.toContain('\u200B');
+      expect(unicodeObjRes.message).toContain('\\u{202e}');
+      expect(unicodeObjRes.message).toContain('\\u{200b}');
+    }
+
+    upstream.failWith(
+      new WicketError('UPSTREAM_ERROR', 'raw', {
+        message: 'bad input',
+        data: 'str\u202Ehidden\u200Bval',
+      }),
+    );
+    const unicodeStrRes = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: '3' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(unicodeStrRes.kind).toBe('refused');
+    if (unicodeStrRes.kind === 'refused') {
+      expect(unicodeStrRes.code).toBe('UPSTREAM_ERROR');
+      expect(unicodeStrRes.message).not.toContain('\u202E');
+      expect(unicodeStrRes.message).not.toContain('\u200B');
+      expect(unicodeStrRes.message).toContain('\\u{202e}');
+      expect(unicodeStrRes.message).toContain('\\u{200b}');
+    }
   });
 });
