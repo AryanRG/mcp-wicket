@@ -4,16 +4,58 @@
  * fixture and the client setup work. It does not go through the wicket proxy,
  * which arrives with `serve` in A4.
  */
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
-import { ensureBuilt, runCli } from '../helpers/built-cli.ts';
+import { BIN, ensureBuilt, runCli } from '../helpers/built-cli.ts';
 
-const STUBS = ['budget'] as const;
 const BASIC_STDIO = fileURLToPath(new URL('../fixtures/servers/basic-stdio.ts', import.meta.url));
+const temps: string[] = [];
+
+function runCliWithEnv(args: readonly string[], env: Record<string, string | undefined>, cwd: string) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [BIN, ...args], {
+      cwd,
+      env: { ...process.env, NO_COLOR: '1', ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => err.push(chunk));
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`mcp-wicket ${args.join(' ')} timed out`));
+    }, 30_000);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        code,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+      });
+    });
+    child.stdin.end();
+  });
+}
+
+afterEach(() => {
+  while (temps.length > 0) {
+    const dir = temps.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 beforeAll(() => {
   ensureBuilt();
@@ -24,12 +66,6 @@ describe('built CLI', () => {
     const result = await runCli(['--version']);
     expect(result.code).toBe(0);
     expect(result.stdout.toString('utf8').trim()).toBe('0.0.0');
-  });
-
-  it.each(STUBS)('%s exits 70 with the stub message', async (name) => {
-    const result = await runCli([name]);
-    expect(result.code).toBe(70);
-    expect(result.stderr).toBe(`mcp-wicket ${name}: not implemented yet\n`);
   });
 
   it('init without --from or --restore exits 2 with a helpful usage error on stderr', async () => {
@@ -60,6 +96,62 @@ describe('built CLI', () => {
     expect(result.code).toBe(2);
     expect(result.stdout.length).toBe(0);
     expect(result.stderr).toContain('mcp-wicket lock:');
+  });
+
+  it('budget with a missing config exits 2 with a helpful error on stderr', async () => {
+    const result = await runCli(['budget', '--config', 'nonexistent-wicket.yaml']);
+    expect(result.code).toBe(2);
+    expect(result.stdout.length).toBe(0);
+    expect(result.stderr).toContain('mcp-wicket budget:');
+  });
+
+  it('budget measures a live stdio server, emits JSON with schemaVersion 1, and enforces --fail-over', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wicket-e2e-budget-'));
+    temps.push(dir);
+    const stateDir = join(dir, 'state');
+    const configPath = join(dir, 'wicket.yaml');
+    writeFileSync(
+      configPath,
+      [
+        'version: 1',
+        'surface:',
+        '  mode: search',
+        'servers:',
+        '  demo:',
+        '    transport: stdio',
+        `    command: ${JSON.stringify(process.execPath)}`,
+        `    args: [${JSON.stringify(BASIC_STDIO)}]`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const env = { HOME: dir, XDG_STATE_HOME: stateDir };
+    const pass = await runCliWithEnv(
+      ['budget', '--config', configPath, '--calls', '3', '--by-tool', '--json'],
+      env,
+      dir,
+    );
+    expect(pass.code).toBe(0);
+    const parsed = JSON.parse(pass.stdout) as {
+      schemaVersion: number;
+      tokenizer: string;
+      configuredSurface: string;
+      totals: { tools: number; eagerTokens: number };
+      byTool: readonly unknown[];
+    };
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.tokenizer).toBe('o200k_base');
+    expect(parsed.configuredSurface).toBe('search');
+    expect(parsed.totals.tools).toBe(6);
+    expect(parsed.totals.eagerTokens).toBeGreaterThan(0);
+    expect(parsed.byTool).toHaveLength(6);
+
+    const fail = await runCliWithEnv(['budget', '--config', configPath, '--fail-over', '1', '--json'], env, dir);
+    expect(fail.code).toBe(1);
+    const failedReport = JSON.parse(fail.stdout) as { ok: boolean; failOver: { exceeded: boolean } };
+    expect(failedReport.ok).toBe(false);
+    expect(failedReport.failOver.exceeded).toBe(true);
   });
 
   it('no command prints help to stderr and exits 2', async () => {
