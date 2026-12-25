@@ -253,19 +253,39 @@ describe('mcp-wicket init', () => {
       const input = join(cwd, 'client.json');
       const legacy = { type: 'sse', url: 'https://legacy.example.com/sse' };
       const modern = { type: 'streamable-http', url: 'https://modern.example.com/mcp' };
-      await writeFile(input, JSON.stringify({ mcpServers: { legacy, api: modern }, servers: { api: legacy } }));
+      const secondary = { api: legacy, legacy: { command: 'node', args: ['shadowed.js'] } };
+      await writeFile(input, JSON.stringify({ mcpServers: { legacy, api: modern }, servers: secondary }));
       const io = fakeCommandIo({ HOME: home });
       expect(await runInit({ from: 'json', input, install: true }, io, { cwd, home })).toBe(0);
       expect(io.err.join('')).toContain('unsupported legacy SSE');
       const yaml = await readFile(join(cwd, 'wicket.yaml'), 'utf8');
       expect(yaml).toContain(modern.url);
       expect(yaml).not.toContain(legacy.url);
+      expect(yaml).not.toContain('shadowed.js');
       const updated = JSON.parse(await readFile(input, 'utf8')) as {
         mcpServers: Record<string, unknown>;
         servers: Record<string, unknown>;
       };
       expect(updated.mcpServers).toEqual({ legacy, wicket: expect.objectContaining({ command: 'npx' }) });
-      expect(updated.servers).toEqual({ api: legacy });
+      expect(updated.servers).toEqual(secondary);
+    });
+
+    it('keeps a project SSE server ahead of a same-named Claude user server on --install', async () => {
+      const projectPath = join(cwd, '.mcp.json');
+      const userPath = join(home, '.claude.json');
+      const api = { type: 'sse', url: 'https://legacy.example.com/sse' };
+      const userConfig = JSON.stringify({ mcpServers: { api: { command: 'node', args: ['user-api.js'] } } });
+      await writeFile(projectPath, JSON.stringify({ mcpServers: { api, docs: { command: 'node' } } }));
+      await writeFile(userPath, userConfig);
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'claude', install: true }, io, { cwd, home })).toBe(0);
+      expect(io.err.join('')).toContain('shadowed: server "api"');
+      const loaded = await createConfigLoader().load(join(cwd, 'wicket.yaml'), {});
+      expect([...loaded.config.servers.keys()]).toEqual(['docs']);
+      const updated = JSON.parse(await readFile(projectPath, 'utf8')) as { mcpServers: Record<string, unknown> };
+      expect(updated.mcpServers).toEqual({ api, wicket: expect.objectContaining({ command: 'npx' }) });
+      expect(await readFile(userPath, 'utf8')).toBe(userConfig);
     });
 
     it('installs into .mcp.json with pinned version, moves secrets to wicket env, backs up 0600, and restores byte-identically', async () => {
@@ -310,7 +330,7 @@ describe('mcp-wicket init', () => {
       });
 
       // Standalone commands need the name even after the value moves to the client.
-      expect(ioInstall.err.join('')).toMatch(/shell.*mcp-wicket lock.*mcp-wicket budget.*\n  AUTHORIZATION_TOKEN/);
+      expect(ioInstall.err.join('')).toMatch(/shell.*mcp-wicket lock.*mcp-wicket budget.*\n {2}AUTHORIZATION_TOKEN/);
       expect(ioInstall.out.join('') + ioInstall.err.join('')).not.toContain(token);
 
       // Restore round-trip is byte-identical.
