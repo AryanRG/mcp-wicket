@@ -4,16 +4,33 @@
  * secrets exported) and the README o200k_base budget figures stay reproducible.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 const ROOT = resolve(import.meta.dirname, '..', '..');
 const BIN = resolve(ROOT, 'dist', 'bin.js');
 
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function runCli(args: readonly string[]) {
-  const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: '1' };
+  const homeDir = mkdtempSync(join(tmpdir(), 'wicket-examples-e2e-'));
+  tempDirs.push(homeDir);
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    NO_COLOR: '1',
+    HOME: homeDir,
+    XDG_STATE_HOME: join(homeDir, 'state'),
+  };
   delete env['GITHUB_TOKEN'];
   delete env['WAREHOUSE_READONLY_URL'];
   const result = spawnSync(process.execPath, [BIN, ...args], {

@@ -35,11 +35,11 @@ No account, no telemetry, no model calls.
 Measured on the committed 150-tool fixture ([`test/fixtures/servers/large-catalog.ts`](test/fixtures/servers/large-catalog.ts)) using the `o200k_base` tokenizer (other models tokenize differently):
 
 | How tools load                 | At start (`o200k_base`) | After 3 tool lookups (`o200k_base`) |
-| ------------------------------ | ----------------------: | ----------------------------------: |
-| All schemas up front (eager)   |                   8,513 |                               8,513 |
-| Client-native deferral (est.)  |                     784 |                                 947 |
-| `mcp-wicket`, `search` surface |                     439 |                               1,599 |
-| `mcp-wicket`, `direct` surface |                   8,934 |                               8,934 |
+| ------------------------------ | ----------------------- | ----------------------------------- |
+| All schemas up front (eager)   | 8,513                   | 8,513                               |
+| Client-native deferral (est.)  | 784                     | 947                                 |
+| `mcp-wicket`, `search` surface | 439                     | 1,599                               |
+| `mcp-wicket`, `direct` surface | 8,934                   | 8,934                               |
 
 - **Against eager loading:** `surface: search` saves 8,074 tokens (94.8%) at session start and 6,914 tokens (81.2%) after 3 lookups.
 - **Against client-native deferral (est.):** `surface: search` saves 345 tokens (44.0%) at session start, but costs 652 more tokens (+68.8%) after 3 lookups because search and describe responses add discovery overhead.
@@ -64,7 +64,7 @@ Requires Node.js `>=22.12` (Linux and macOS).
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mcp-wicket init`   | Import servers from Claude Code, Cursor, Codex, or MCP JSON into `wicket.yaml` with literal secrets extracted to `${VAR}`. Supports dry run, `--write`, `--install`, and `--restore`. |
 | `mcp-wicket lock`   | Connect to upstreams, review diffs (highlighting `x-mcp-header` annotations and invisible Unicode), and write RFC 8785 hashes to `wicket.lock.json`. Use `--check` in CI.             |
-| `mcp-wicket serve`  | Run the proxy over stdio (default) or hardened loopback HTTP (`127.0.0.1` + `WICKET_HTTP_TOKEN`). Supports `--surface search                                                          | direct`and`--headless`. |
+| `mcp-wicket serve`  | Run the proxy over stdio (default) or hardened loopback HTTP (`127.0.0.1` + `WICKET_HTTP_TOKEN`). Supports `--surface search`, `--surface direct`, and `--headless`.                  |
 | `mcp-wicket test`   | Run offline policy suites (`--suite`) with `--require-coverage`, or trace a single call (`--tool`, `--args`). Needs no servers, no network, and no exported upstream secrets.         |
 | `mcp-wicket budget` | Measure `o200k_base` tool-definition token cost per surface and compare against eager loading and estimated client-native deferral. Supports `--fail-over` for CI gates.              |
 | `mcp-wicket audit`  | Read, filter, or `--tail` local redacted JSONL decision and outcome receipts offline.                                                                                                 |

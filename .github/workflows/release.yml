@@ -109,11 +109,12 @@ jobs:
             try {
               execFileSync("tar", ["-xzf", tarball, "-C", tmp]);
               const distDir = path.join(tmp, "package", "dist");
-              const localPathRe = /\/(?:home|Users|root)\/|C:\\\\/i;
-              for (const name of fs.readdirSync(distDir)) {
-                const text = fs.readFileSync(path.join(distDir, name), "utf8");
+              const localPathRe = /\/(?:home|Users|root)\/|C:\\/i;
+              for (const entry of fs.readdirSync(distDir, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                const text = fs.readFileSync(path.join(distDir, entry.name), "utf8");
                 if (localPathRe.test(text)) {
-                  throw new Error(`Embedded local path found in dist/${name}`);
+                  throw new Error(`Embedded local path found in dist/${entry.name}`);
                 }
               }
             } finally {

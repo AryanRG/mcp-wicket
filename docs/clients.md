@@ -165,7 +165,8 @@ In `--headless` mode, every call that requires confirmation (matching a `confirm
 | Stdio (`2026-07-28` modern or legacy) | Yes                       | Supported (`inputRequired` on modern; SDK shim to `elicitation/create` on legacy). `allow_session` offered only when all rules allow it and no argument was shortened or redacted. |
 | HTTP (`2026-07-28` modern)            | Yes                       | Supported via multi round-trip `inputRequired`. `allow_session` is never offered over HTTP.                                                                                        |
 | HTTP (legacy, stateless)              | Any                       | Not available; denied with `CONFIRM_UNAVAILABLE` by default.                                                                                                                       |
-| Any transport                         | No (or `--headless`)      | Denied with `CONFIRM_UNAVAILABLE` by default.                                                                                                                                      |
+| Any transport                         | No                        | Denied with `CONFIRM_UNAVAILABLE` by default (can only be overridden with `unsafe: true` and `confirm.unavailable: allow`).                                                        |
+| Any transport (`--headless`)          | Any                       | Always denied with `CONFIRM_UNAVAILABLE`, regardless of `confirm.unavailable`.                                                                                                     |
 
 ### `tools/list` change notifications
 

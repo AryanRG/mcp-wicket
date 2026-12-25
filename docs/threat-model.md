@@ -106,22 +106,22 @@ Layered detectors scan strings and object keys across tool results (`text`, `str
 
 ## 9. Summary of threats and controls
 
-| Threat                                             | Primary control                                                    | Verification suite                                                                 |
-| -------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `wicket_call` bypassing policy                     | Single 13-step `CallPipeline`                                      | `test/security/bypass/entrypoints.test.ts`                                         |
-| Tool name alias, case, or Unicode confusion        | Exact map lookup, ASCII-only names                                 | `test/security/bypass/names.test.ts`                                               |
-| Undocumented argument alias                        | Strict unknown-property rejection                                  | `test/security/bypass/schema.test.ts`                                              |
-| Empty array or missing leaf under `[*]`            | Empty array treated as missing unless `allow_empty`                | `test/security/bypass/wildcards.test.ts`                                           |
-| Path traversal, symlink, or dangling link          | Segment-by-segment `fs_path` walk and resolved exclusions          | `test/security/bypass/paths.test.ts`                                               |
-| URL parser differential or IP encoding             | Raw checks, WHATWG parser, strict IP/dot checks, effect defaults   | `test/security/bypass/urls.test.ts`                                                |
-| SQL write hidden in CTE, function, or NUL          | NUL/size checks, `libpg-query` worker, AST & function allowlists   | `test/security/bypass/sql.test.ts`                                                 |
-| ReDoS or schema `$ref` / `uniqueItems` DoS         | RE2JS, limits, 10,000-node cap, outputSchema checks                | `test/security/bypass/redos.test.ts`, `test/security/integrity/schema-dos.test.ts` |
-| Prototype pollution or argument mutation           | `__proto__` rejection, own-property lookup, frozen copy            | `test/security/bypass/proto.test.ts`, `test/security/bypass/toctou.test.ts`        |
-| Rug pull or mid-session definition swap            | RFC 8785 lockfile, quarantine, pre-forward generation pin          | `test/e2e/serve-and-lock.test.ts`                                                  |
-| Confirmation replay, spoofing, or rule masking     | Signed `requestState`, single-use nonces, all `confirmRules` bound | `test/security/pipeline/`, `test/unit/pipeline/pipeline.test.ts`                   |
-| Secret leaks in results, progress, errors, logs    | Layered redaction across every output surface                      | `test/security/redaction/`                                                         |
-| Browser or cross-origin call to local HTTP port    | `127.0.0.1`, `Host` check, no `Origin`, SHA-256 timing-safe auth   | `test/security/http/http-security.test.ts`                                         |
-| Cross-server credential leakage or orphan children | Minimal child env, POSIX process-group reaping                     | `test/unit/upstream/`                                                              |
+| Threat                                             | Primary control                                                    | Verification suite                                                                             |
+| -------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `wicket_call` bypassing policy                     | Single 13-step `CallPipeline`                                      | `test/security/pipeline/bypass-entrypoints.test.ts`                                            |
+| Tool name alias, case, or Unicode confusion        | Exact map lookup, ASCII-only names                                 | `test/security/policy/names.test.ts`                                                           |
+| Undocumented argument alias                        | Strict unknown-property rejection                                  | `test/unit/integrity/schema-validator.test.ts`, `test/security/integrity/schema-dos.test.ts`   |
+| Empty array or missing leaf under `[*]`            | Empty array treated as missing unless `allow_empty`                | `test/security/policy/wildcards.test.ts`                                                       |
+| Path traversal, symlink, or dangling link          | Segment-by-segment `fs_path` walk and resolved exclusions          | `test/security/bypass/paths.test.ts`                                                           |
+| URL parser differential or IP encoding             | Raw checks, WHATWG parser, strict IP/dot checks, effect defaults   | `test/security/bypass/urls.test.ts`                                                            |
+| SQL write hidden in CTE, function, or NUL          | NUL/size checks, `libpg-query` worker, AST & function allowlists   | `test/security/bypass/sql.test.ts`                                                             |
+| ReDoS or schema `$ref` / `uniqueItems` DoS         | RE2JS, limits, 10,000-node cap, outputSchema checks                | `test/security/policy/redos.test.ts`, `test/security/integrity/schema-dos.test.ts`             |
+| Prototype pollution or argument mutation           | `__proto__` rejection, own-property lookup, frozen copy            | `test/security/policy/proto.test.ts`, `test/security/pipeline/bypass-toctou-and-proto.test.ts` |
+| Rug pull or mid-session definition swap            | RFC 8785 lockfile, quarantine, pre-forward generation pin          | `test/security/integrity/rugpull-drift.test.ts`, `test/e2e/serve-and-lock.test.ts`             |
+| Confirmation replay, spoofing, or rule masking     | Signed `requestState`, single-use nonces, all `confirmRules` bound | `test/security/pipeline/`, `test/unit/pipeline/pipeline.test.ts`                               |
+| Secret leaks in results, progress, errors, logs    | Layered redaction across every output surface                      | `test/security/redaction/`                                                                     |
+| Browser or cross-origin call to local HTTP port    | `127.0.0.1`, `Host` check, no `Origin`, SHA-256 timing-safe auth   | `test/security/http/http-security.test.ts`                                                     |
+| Cross-server credential leakage or orphan children | Minimal child env, POSIX process-group reaping                     | `test/unit/upstream/`                                                                          |
 
 ---
 

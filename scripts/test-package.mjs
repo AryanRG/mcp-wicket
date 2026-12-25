@@ -192,10 +192,11 @@ try {
     existsSync(installedSchema),
     'missing schema/wicket.schema.json',
   );
-  const localPathPattern = /\/(?:home|Users|root)\/|C:\\\\/i;
-  const distFilesWithLocalPaths = readdirSync(join(installedPkgDir, 'dist')).filter((name) =>
-    localPathPattern.test(readFileSync(join(installedPkgDir, 'dist', name), 'utf8')),
-  );
+  const localPathPattern = /\/(?:home|Users|root)\/|C:\\/i;
+  const distFilesWithLocalPaths = readdirSync(join(installedPkgDir, 'dist'), { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .filter((name) => localPathPattern.test(readFileSync(join(installedPkgDir, 'dist', name), 'utf8')));
   check(
     'installed dist/ files contain zero embedded local paths',
     distFilesWithLocalPaths.length === 0,
