@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const STUBS = ['serve', 'lock', 'test', 'budget', 'audit'];
+const STUBS = ['serve', 'lock', 'budget'];
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const failures = [];
@@ -115,6 +115,41 @@ try {
       !initDryRun.stdout.includes(sampleSecret) &&
       !initDryRun.stderr.includes(sampleSecret),
     `exit ${String(initDryRun.status)}`,
+  );
+
+  const testUsage = cli(['test']);
+  check(
+    'test with no flags exits 2 with usage error',
+    testUsage.status === 2 && testUsage.stderr.includes('mcp-wicket test:') && testUsage.stdout.length === 0,
+    `exit ${String(testUsage.status)}`,
+  );
+
+  const smokeConfig = join(projectDir, 'smoke-wicket.yaml');
+  writeFileSync(
+    smokeConfig,
+    'version: 1\nservers:\n  demo:\n    transport: stdio\n    command: node\n    args: ["demo.js"]\nrules:\n  - id: demo-allow\n    effect: allow\n    tools: ["demo.ping"]\n',
+  );
+  const testTrace = cli(['test', '--config', smokeConfig, '--tool', 'demo.ping', '--args', '{}', '--json']);
+  check(
+    'test --tool evaluates offline and emits JSON with schemaVersion',
+    testTrace.status === 0 && testTrace.stdout.includes('"schemaVersion": 1') && testTrace.stdout.includes('"allow"'),
+    `exit ${String(testTrace.status)}`,
+  );
+
+  const auditMissing = cli(['audit', '--config', 'missing-wicket.yaml']);
+  check(
+    'audit with missing config exits 2 with error',
+    auditMissing.status === 2 && auditMissing.stderr.includes('mcp-wicket audit:') && auditMissing.stdout.length === 0,
+    `exit ${String(auditMissing.status)}`,
+  );
+
+  const auditEmpty = cli(['audit', '--config', smokeConfig, '--json']);
+  check(
+    'audit with valid config exits 0 and emits JSON with schemaVersion',
+    auditEmpty.status === 0 &&
+      auditEmpty.stdout.includes('"schemaVersion": 1') &&
+      auditEmpty.stdout.includes('"records"'),
+    `exit ${String(auditEmpty.status)}`,
   );
 
   const serve = cli(['serve']);

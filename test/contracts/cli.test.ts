@@ -79,7 +79,7 @@ describe('command registry', () => {
   });
 });
 
-const STUB_NAMES: readonly CommandName[] = ['serve', 'lock', 'test', 'budget', 'audit'];
+const STUB_NAMES: readonly CommandName[] = ['serve', 'lock', 'budget'];
 
 describe('main', () => {
   it.each(STUB_NAMES)('%s stub returns 70 and explains itself on stderr', async (name) => {
@@ -94,6 +94,21 @@ describe('main', () => {
     expect(await main(['init'], io)).toBe(2);
     expect(io.err.join('')).toContain('mcp-wicket init:');
     expect(io.err.join('')).toContain('--from');
+    expect(io.out).toEqual([]);
+  });
+
+  it('test without --suite or --tool returns 2 with a helpful usage error on stderr', async () => {
+    const io = fakeCommandIo();
+    expect(await main(['test'], io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket test:');
+    expect(io.err.join('')).toContain('--suite');
+    expect(io.out).toEqual([]);
+  });
+
+  it('audit with a missing config returns 2 with a helpful error on stderr', async () => {
+    const io = fakeCommandIo();
+    expect(await main(['audit', '--config', 'nonexistent-wicket.yaml'], io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket audit:');
     expect(io.out).toEqual([]);
   });
 
