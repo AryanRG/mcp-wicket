@@ -24,11 +24,11 @@ describe('built CLI keeps stdout clean', () => {
     [['serve', '--transport', 'stdio']],
     [['serve', '--config', 'missing.yaml', '--log-level', 'debug']],
     [['serve', '--headless', '--surface', 'search']],
-  ])('mcp-wicket %j writes zero bytes to stdout and exits 70', async (args) => {
+  ])('mcp-wicket %j writes zero bytes to stdout and exits 2 when config is missing', async (args) => {
     const result = await runCli(args);
     expect(result.stdout.length).toBe(0);
-    expect(result.code).toBe(70);
-    expect(result.stderr).toContain('mcp-wicket serve: not implemented yet');
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('mcp-wicket serve:');
   });
 
   it.each([
