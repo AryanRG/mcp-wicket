@@ -1,0 +1,11 @@
+version: 1
+
+surface:
+  mode: search
+
+servers:
+  catalog:
+    transport: stdio
+    command: node
+    args: ["test/fixtures/servers/large-catalog.ts"]
+    summary: 150 tools across GitHub, Postgres, Files, K8s, Slack, and Stripe

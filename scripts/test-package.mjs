@@ -153,6 +153,23 @@ try {
   if (tarballs.length !== 1) throw new Error(`expected one tarball, found ${tarballs.length}`);
   const tarball = join(packDir, tarballs[0]);
 
+  const tarList = mustRun('tar -tzf', 'tar', ['-tzf', tarball]);
+  const tarEntries = tarList.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const hasTestFiles = tarEntries.some((entry) => entry.startsWith('package/test/') || entry.includes('/test/'));
+  const hasSourceMaps = tarEntries.some((entry) => entry.endsWith('.map'));
+  check('tarball contains zero test/ files', !hasTestFiles, `found test files in tarball`);
+  check('tarball contains zero .map source maps', !hasSourceMaps, `found .map files in tarball`);
+  check(
+    'tarball includes dist/bin.js, dist/sql-worker.js, and schema/wicket.schema.json',
+    tarEntries.includes('package/dist/bin.js') &&
+      tarEntries.includes('package/dist/sql-worker.js') &&
+      tarEntries.includes('package/schema/wicket.schema.json'),
+    `missing required files in tarball`,
+  );
+
   const projectDir = tempDir('wicket-install-');
   const stateDir = join(projectDir, 'state');
   writeFileSync(
@@ -166,8 +183,25 @@ try {
 
   const bin = join(projectDir, 'node_modules', '.bin', process.platform === 'win32' ? 'mcp-wicket.cmd' : 'mcp-wicket');
   if (!existsSync(bin)) throw new Error('the installed package did not link the mcp-wicket bin');
-  const installedWorker = join(projectDir, 'node_modules', 'mcp-wicket', 'dist', 'sql-worker.js');
+  const installedPkgDir = join(projectDir, 'node_modules', 'mcp-wicket');
+  const installedWorker = join(installedPkgDir, 'dist', 'sql-worker.js');
+  const installedSchema = join(installedPkgDir, 'schema', 'wicket.schema.json');
   check('installed package includes dist/sql-worker.js', existsSync(installedWorker), 'missing dist/sql-worker.js');
+  check(
+    'installed package includes schema/wicket.schema.json',
+    existsSync(installedSchema),
+    'missing schema/wicket.schema.json',
+  );
+  const localPathPattern = /\/(?:home|Users|root)\/|C:\\/i;
+  const distFilesWithLocalPaths = readdirSync(join(installedPkgDir, 'dist'), { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .filter((name) => localPathPattern.test(readFileSync(join(installedPkgDir, 'dist', name), 'utf8')));
+  check(
+    'installed dist/ files contain zero embedded local paths',
+    distFilesWithLocalPaths.length === 0,
+    `found local paths in: ${distFilesWithLocalPaths.join(', ')}`,
+  );
 
   const childEnv = { ...process.env, NO_COLOR: '1', HOME: projectDir, XDG_STATE_HOME: stateDir };
   const cli = (args, extraOpts = {}) =>

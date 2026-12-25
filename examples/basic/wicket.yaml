@@ -1,0 +1,167 @@
+# Example policy for mcp-wicket.
+# Test it offline with no servers and no secrets exported:
+#   mcp-wicket test --config examples/basic/wicket.yaml --suite examples/basic/wicket.test.yaml --require-coverage
+version: 1
+
+surface:
+  mode: search
+  expose:
+    - github.get_issue
+  search_limit: 8
+
+servers:
+  github:
+    transport: http
+    url: https://mcp.example.com/github
+    headers:
+      Authorization: "Bearer ${GITHUB_TOKEN}"
+    summary: Issues and pull requests
+
+  warehouse:
+    transport: stdio
+    command: npx
+    args: ["-y", "example-postgres-mcp@1.4.2"]
+    env:
+      DATABASE_URL: "${WAREHOUSE_READONLY_URL}"
+    start: lazy
+    required: false
+    connect_timeout: 30s
+    call_timeout: 5m
+    idle_timeout: off
+    summary: Analytics database
+
+  files:
+    transport: stdio
+    command: npx
+    args: ["-y", "example-filesystem-mcp@2.1.0", "/work/site"]
+    summary: Workspace site files
+
+  browser:
+    transport: stdio
+    command: npx
+    args: ["-y", "example-fetch-mcp@1.0.0"]
+    summary: Documentation web fetch
+
+defaults:
+  action: confirm
+  remember: session
+
+lock:
+  file: wicket.lock.json
+  required: true
+  on_change: block
+  refresh: 10m
+
+confirm:
+  unavailable: deny
+  timeout: 5m
+
+secrets:
+  input: confirm
+  results: redact
+  entropy: audit
+  ignore_env: []
+
+audit:
+  arguments: redacted
+  on_failure: deny
+  max_file_size: 10MiB
+  max_files: 10
+
+limits:
+  max_argument_bytes: 1MiB
+  max_result_bytes: 10MiB
+  max_array_items: 10000
+  max_object_keys: 1000
+  max_concurrent_calls: 16
+
+rules:
+  - id: github-reads
+    effect: allow
+    tools: ["github.get_*", "github.list_*", "github.search_*"]
+
+  - id: github-draft-prs
+    effect: allow
+    tools: ["github.create_pull_request"]
+    when:
+      - { path: owner, equals: acme }
+      - { path: repo, in: [web, docs] }
+
+  - id: github-prs-must-be-draft
+    effect: require
+    tools: ["github.create_pull_request"]
+    when:
+      - { path: draft, equals: true }
+    reason: Agents may open draft pull requests only.
+
+  - id: github-merges-need-approval
+    effect: confirm
+    tools: ["github.merge_pull_request"]
+    remember: none
+    reason: Merges need a person.
+
+  - id: github-no-delete
+    effect: deny
+    tools: ["github.delete_*"]
+    reason: Deletions are done by people.
+
+  - id: warehouse-queries
+    effect: allow
+    tools: ["warehouse.query"]
+
+  - id: warehouse-read-only
+    effect: require
+    tools: ["warehouse.query"]
+    when:
+      - path: sql
+        sql: { dialect: postgres, mode: read_only, max_bytes: 64KiB }
+    reason: Only single read-only statements are allowed.
+
+  - id: file-access
+    effect: allow
+    tools: ["files.read_file", "files.list_directory"]
+
+  - id: files-stay-in-site
+    effect: require
+    tools: ["files.read_file", "files.list_directory"]
+    when:
+      - path: path
+        fs_path: { within: ["/work/site"], resolve_symlinks: true }
+    reason: File access is limited to the site directory.
+
+  - id: no-env-files
+    effect: require
+    tools: ["files.*"]
+    when:
+      - path: path
+        fs_path:
+          within: ["/work/site"]
+          exclude_globs: ["**/.env*"]
+          resolve_symlinks: true
+    reason: Environment files are never read or written.
+
+  - id: docs-fetch-allow
+    effect: allow
+    tools: ["browser.fetch"]
+
+  - id: docs-fetch-https-only
+    effect: require
+    tools: ["browser.fetch"]
+    when:
+      - path: url
+        url: { schemes: [https], hosts: ["docs.example.com", "*.docs.example.com"], ports: [443] }
+    reason: Fetches are limited to HTTPS documentation hosts on port 443.
+
+  - id: block-metadata-address
+    effect: deny
+    tools: ["browser.fetch"]
+    when:
+      - path: url
+        url: { hosts: ["169.254.169.254", "localhost"] }
+    reason: Cloud metadata and loopback hosts are blocked.
+
+  - id: hide-emails
+    effect: redact
+    tools: ["warehouse.query"]
+    patterns:
+      - { name: email, regex: '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' }

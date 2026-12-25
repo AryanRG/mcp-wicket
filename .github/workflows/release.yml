@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-draft:
+    name: verify, pack, and draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const tag = process.env.TAG_NAME || "";
+            const expected = `v${pkg.version}`;
+            if (tag !== expected) {
+              console.error(`Tag ${tag} does not match package.json version (${expected})`);
+              process.exit(1);
+            }
+            console.log(`Tag ${tag} matches package.json version ${pkg.version}`);
+          '
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run quality, security, and packaging checks
+        run: |
+          npm run format:check
+          npm run lint
+          npm run typecheck
+          npm run build
+          npm run check:generated
+          npm run check:deps
+          npm run check:style
+          npm test
+          npm run test:security
+          npm run test:e2e
+          npm run test:package
+
+      - name: Pack and inspect tarball
+        run: |
+          mkdir -p release-artifacts
+          npm pack --ignore-scripts --pack-destination release-artifacts
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const os = require("node:os");
+
+            const dir = "release-artifacts";
+            const tarballs = fs.readdirSync(dir).filter((f) => f.endsWith(".tgz"));
+            if (tarballs.length !== 1) {
+              throw new Error(`Expected 1 tarball in ${dir}, found ${tarballs.length}`);
+            }
+            const tarball = path.join(dir, tarballs[0]);
+            const entries = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
+              .split("\n")
+              .filter(Boolean);
+
+            const required = [
+              "package/dist/bin.js",
+              "package/dist/sql-worker.js",
+              "package/schema/wicket.schema.json",
+              "package/README.md",
+              "package/CHANGELOG.md",
+              "package/SECURITY.md",
+              "package/LICENSE",
+              "package/package.json",
+            ];
+            for (const req of required) {
+              if (!entries.includes(req)) {
+                throw new Error(`Tarball missing required file: ${req}`);
+              }
+            }
+            for (const entry of entries) {
+              if (entry.startsWith("package/test/") || entry.includes("/test/")) {
+                throw new Error(`Tarball contains test file: ${entry}`);
+              }
+              if (entry.endsWith(".map")) {
+                throw new Error(`Tarball contains source map: ${entry}`);
+              }
+            }
+
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wicket-inspect-"));
+            try {
+              execFileSync("tar", ["-xzf", tarball, "-C", tmp]);
+              const distDir = path.join(tmp, "package", "dist");
+              const localPathRe = /\/(?:home|Users|root)\/|C:\\/i;
+              for (const entry of fs.readdirSync(distDir, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                const text = fs.readFileSync(path.join(distDir, entry.name), "utf8");
+                if (localPathRe.test(text)) {
+                  throw new Error(`Embedded local path found in dist/${entry.name}`);
+                }
+              }
+            } finally {
+              fs.rmSync(tmp, { recursive: true, force: true });
+            }
+
+            console.log(`Tarball inspection passed (${entries.length} files): ${tarballs[0]}`);
+          '
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd release-artifacts && sha256sum *.tgz > SHA256SUMS)
+          cat release-artifacts/SHA256SUMS
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          TARBALL="$(ls release-artifacts/*.tgz)"
+          gh release create "$TAG_NAME" \
+            --draft \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --notes "Draft release for $TAG_NAME. Review CHANGELOG.md, verify manual client checks in docs/clients.md, and publish manually. No npm publish is performed automatically by this workflow." \
+            "$TARBALL" \
+            release-artifacts/SHA256SUMS
