@@ -2,7 +2,7 @@
 // Package test (design 8.2, "Package"). Builds, packs the tarball, installs
 // it into an empty temporary project with --ignore-scripts, and runs the
 // installed CLI. The MCP handshake check is added when `serve` exists (A4).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,6 +44,99 @@ function tempDir(prefix) {
   return dir;
 }
 
+function runServeHandshake(command, args, { cwd, env, timeoutMs = 15_000 }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdoutBuffer = '';
+    const stdoutLines = [];
+    const responses = new Map();
+    let allJsonRpc = true;
+    let sawInitializeResult = false;
+    let sawSearchMetaTool = false;
+    let sentToolsList = false;
+    let endedStdin = false;
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`installed serve handshake timed out after ${String(timeoutMs)}ms`));
+    }, timeoutMs);
+
+    const sendRpc = (msg) => {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+    };
+
+    const handleLine = (line) => {
+      stdoutLines.push(line);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        allJsonRpc = false;
+        return;
+      }
+      if (msg.jsonrpc !== '2.0') allJsonRpc = false;
+      if (typeof msg.id === 'number') {
+        responses.set(msg.id, msg);
+      }
+      if (msg.id === 1 && msg.result?.serverInfo?.name === 'mcp-wicket') {
+        sawInitializeResult = true;
+      }
+      if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+        sawSearchMetaTool = msg.result.tools.some((t) => t.name === 'wicket_search');
+      }
+
+      if (!sentToolsList && responses.has(1)) {
+        sentToolsList = true;
+        sendRpc({ method: 'notifications/initialized' });
+        sendRpc({ id: 2, method: 'tools/list', params: {} });
+      }
+      if (!endedStdin && responses.has(1) && responses.has(2)) {
+        endedStdin = true;
+        child.stdin.end();
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuffer += chunk.toString('utf8');
+      let nl = stdoutBuffer.indexOf('\n');
+      while (nl !== -1) {
+        const line = stdoutBuffer.slice(0, nl).trim();
+        stdoutBuffer = stdoutBuffer.slice(nl + 1);
+        if (line.length > 0) handleLine(line);
+        nl = stdoutBuffer.indexOf('\n');
+      }
+    });
+
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      const trailing = stdoutBuffer.trim();
+      if (trailing.length > 0) handleLine(trailing);
+      resolve({
+        status,
+        lines: stdoutLines.length,
+        allJsonRpc: allJsonRpc && stdoutLines.length >= 2,
+        sawInitializeResult,
+        sawSearchMetaTool,
+      });
+    });
+
+    sendRpc({
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'pkg-smoke', version: '0.0.0' },
+      },
+    });
+  });
+}
+
 try {
   process.stdout.write('test:package: building\n');
   mustRun('npm run build', npm, ['run', 'build']);
@@ -77,10 +170,11 @@ try {
   const installedWorker = join(projectDir, 'node_modules', 'mcp-wicket', 'dist', 'sql-worker.js');
   check('installed package includes dist/sql-worker.js', existsSync(installedWorker), 'missing dist/sql-worker.js');
 
+  const childEnv = { ...process.env, NO_COLOR: '1', HOME: projectDir, XDG_STATE_HOME: stateDir };
   const cli = (args, extraOpts = {}) =>
     run(bin, args, {
       cwd: projectDir,
-      env: { ...process.env, NO_COLOR: '1', XDG_STATE_HOME: stateDir },
+      env: childEnv,
       ...extraOpts,
     });
 
@@ -237,48 +331,18 @@ try {
   );
 
   // Real stdio MCP handshake (initialize + tools/list) against the installed tarball (design 8.2).
+  // End stdin only after receiving JSON-RPC responses for id 1 and id 2 to avoid stdin-EOF races.
   const serveLockfile = join(projectDir, 'wicket.lock.json');
   writeFileSync(serveLockfile, `${JSON.stringify({ lockfileVersion: 1, servers: {} }, null, 2)}\n`);
-  const handshakeInput =
-    [
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-11-25',
-          capabilities: {},
-          clientInfo: { name: 'pkg-smoke', version: '0.0.0' },
-        },
-      }),
-      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-    ].join('\n') + '\n';
-
-  const handshake = cli(['serve', '--config', smokeConfig], { input: handshakeInput, timeout: 15_000 });
-  const stdoutLines = handshake.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  let allJsonRpc = stdoutLines.length >= 2;
-  let sawInitializeResult = false;
-  let sawSearchMetaTool = false;
-  for (const line of stdoutLines) {
-    try {
-      const msg = JSON.parse(line);
-      if (msg.jsonrpc !== '2.0') allJsonRpc = false;
-      if (msg.id === 1 && msg.result?.serverInfo?.name === 'mcp-wicket') sawInitializeResult = true;
-      if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
-        sawSearchMetaTool = msg.result.tools.some((t) => t.name === 'wicket_search');
-      }
-    } catch {
-      allJsonRpc = false;
-    }
-  }
+  const handshake = await runServeHandshake(bin, ['serve', '--config', smokeConfig], {
+    cwd: projectDir,
+    env: childEnv,
+    timeoutMs: 15_000,
+  });
   check(
     'installed serve completes stdio MCP handshake + tools/list with pure JSON-RPC on stdout',
-    handshake.status === 0 && allJsonRpc && sawInitializeResult && sawSearchMetaTool,
-    `exit ${String(handshake.status)}, lines=${String(stdoutLines.length)}, init=${String(sawInitializeResult)}, tools=${String(sawSearchMetaTool)}`,
+    handshake.status === 0 && handshake.allJsonRpc && handshake.sawInitializeResult && handshake.sawSearchMetaTool,
+    `exit ${String(handshake.status)}, lines=${String(handshake.lines)}, init=${String(handshake.sawInitializeResult)}, tools=${String(handshake.sawSearchMetaTool)}`,
   );
 
   const unknownOption = cli(['lock', '--no-such-option']);

@@ -204,4 +204,45 @@ describe('composeServeRuntime', () => {
     await runtime.close();
     await runtime.close();
   });
+
+  it('ignores whitespace-only HOME env and registers WICKET_HTTP_TOKEN in redactor for HTTP mode', async () => {
+    const dir = makeTempDir('wicket-compose-home-token-');
+    const stateDir = join(dir, 'state');
+    const configPath = join(dir, 'wicket.yaml');
+    writeFileSync(
+      configPath,
+      [
+        'version: 1',
+        'servers:',
+        '  demo:',
+        '    transport: stdio',
+        '    command: node',
+        '    args: ["demo.js"]',
+        '',
+      ].join('\n'),
+    );
+
+    const loaded = await createConfigLoader().load(configPath, {});
+    const pathsWithBlankHome = resolveComposePaths(loaded, { env: { HOME: '   ' } }, { cwd: dir, platform: 'darwin' });
+    expect(pathsWithBlankHome.stateRootDir).not.toContain(join(dir, '   '));
+
+    const httpToken = ['compose', 'http', 'token', '0123456789abcdef0123456789abcdef'].join('_');
+    const io = fakeCommandIo({ WICKET_HTTP_TOKEN: httpToken });
+    const pinStore = createPinStore(new Map());
+    const runtime = composeServeRuntime({
+      loaded,
+      pinStore,
+      io,
+      httpToken,
+      paths: { cwd: dir, stateDir },
+    });
+    try {
+      expect(runtime.redactor.registeredSecretNames).toContain('WICKET_HTTP_TOKEN');
+      const scrubbed = runtime.redactor.text(`leaked ${httpToken}`).value;
+      expect(scrubbed).not.toContain(httpToken);
+      expect(scrubbed).toContain('[REDACTED:');
+    } finally {
+      await runtime.close();
+    }
+  });
 });

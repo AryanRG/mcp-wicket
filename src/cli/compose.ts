@@ -29,7 +29,7 @@ import {
 import type { FileAuditWriter, StatePathOptions } from '../audit/index.js';
 import { DefinitionCache, WicketCatalog } from '../catalog/index.js';
 import type { CommandIo } from '../contracts/cli.js';
-import type { LoadedConfig, WicketConfig } from '../contracts/config.js';
+import type { ConfiguredValue, LoadedConfig, WicketConfig } from '../contracts/config.js';
 import type {
   AuditRecord,
   AuditWriter,
@@ -52,6 +52,9 @@ import { EraCache, UpstreamManager } from '../upstream/index.js';
 import type { UpstreamManagerOptions } from '../upstream/index.js';
 
 export type LogLevel = 'error' | 'warn' | 'info' | 'debug';
+
+/** Extra framing headroom above `limits.maxResultBytes` for JSON-RPC envelopes. */
+const JSON_RPC_ENVELOPE_OVERHEAD_BYTES = 64 * 1024;
 
 const LOG_LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
   error: 0,
@@ -138,7 +141,7 @@ export function resolveComposePaths(
 ): ResolvedComposePaths {
   const cwd = resolve(overrides.cwd ?? process.cwd());
   const envHome = io.env['HOME'];
-  const home = resolve(overrides.home ?? (envHome !== undefined && envHome.length > 0 ? envHome : homedir()));
+  const home = resolve(overrides.home ?? (envHome !== undefined && envHome.trim().length > 0 ? envHome : homedir()));
   const statePathOpts: StatePathOptions = {
     env: io.env,
     home,
@@ -203,6 +206,7 @@ export interface ComposeServeOptions {
   readonly io: CommandIo;
   readonly surfaceOverride?: 'search' | 'direct';
   readonly headless?: boolean;
+  readonly httpToken?: string;
   readonly logLevel?: LogLevel;
   readonly logger?: Logger;
   readonly paths?: ComposePathOverrides;
@@ -320,7 +324,21 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
     logger = ownedLogger;
   }
 
-  const redactor = createRedactorFromConfig(effectiveConfig, loaded.configuredValues);
+  const configuredValues: readonly ConfiguredValue[] =
+    options.httpToken !== undefined && options.httpToken.length > 0
+      ? [
+          ...loaded.configuredValues,
+          {
+            server: 'wicket',
+            setting: 'env',
+            name: 'WICKET_HTTP_TOKEN',
+            variables: ['WICKET_HTTP_TOKEN'],
+            value: options.httpToken,
+          },
+        ]
+      : loaded.configuredValues;
+
+  const redactor = createRedactorFromConfig(effectiveConfig, configuredValues);
   ownedLogger?.attachRedactor(redactor);
 
   for (const warning of loaded.warnings) {
@@ -383,6 +401,7 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
     hasher,
     eraCache,
     refreshMs: options.upstreamOptions?.refreshMs ?? effectiveConfig.lock.refreshMs,
+    maxMessageBytes: effectiveConfig.limits.maxResultBytes + JSON_RPC_ENVELOPE_OVERHEAD_BYTES,
     baseEnv: io.env,
     cwd: paths.cwd,
     jsonSchemaValidator: new AjvJsonSchemaValidator(createRe2Ajv()),
@@ -581,6 +600,7 @@ export function composeLockRuntime(options: ComposeLockOptions): ComposedLockRun
     eraCache,
     // Disable background refresh polling during short-lived lock probes.
     refreshMs: 0,
+    maxMessageBytes: loaded.config.limits.maxResultBytes + JSON_RPC_ENVELOPE_OVERHEAD_BYTES,
     baseEnv: io.env,
     cwd: paths.cwd,
     jsonSchemaValidator: new AjvJsonSchemaValidator(createRe2Ajv()),

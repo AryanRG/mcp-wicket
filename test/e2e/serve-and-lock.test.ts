@@ -183,7 +183,7 @@ describe('Milestone A4 E2E: live rug-pull protection', () => {
       ].join('\n'),
     );
 
-    const env = { XDG_STATE_HOME: stateHome };
+    const env = { HOME: stateHome, XDG_STATE_HOME: stateHome };
 
     // 1. Create lockfile via built CLI `mcp-wicket lock --yes`.
     const lockCreate = await runBuiltCli(['lock', '--config', configPath, '--yes'], { cwd: dir, env });
@@ -250,7 +250,7 @@ describe('Milestone A4 E2E: live rug-pull protection', () => {
 
     // Verify audit receipts contain both the initial allowed call and the TOOL_QUARANTINED refusal.
     const loaded = await createConfigLoader().load(configPath, env);
-    const auditDir = resolveAuditDir(loaded.configHash, { env });
+    const auditDir = resolveAuditDir(loaded.configHash, { env, home: stateHome });
     const auditResult = await readAuditRecords(auditDir);
     expect(
       auditResult.records.some((r) => r.event === 'decision' && r['tool'] === 'demo.echo' && r['decision'] === 'allow'),
@@ -339,7 +339,7 @@ describe('Milestone A4 E2E: policy (sql, fs_path, confirm), redaction, search su
       ].join('\n'),
     );
 
-    const env = { XDG_STATE_HOME: stateHome, UPSTREAM_API_SECRET: envSecret };
+    const env = { HOME: stateHome, XDG_STATE_HOME: stateHome, UPSTREAM_API_SECRET: envSecret };
     const locked = await runBuiltCli(['lock', '--config', configPath, '--yes'], { cwd: dir, env });
     expect(locked.code).toBe(0);
 
@@ -435,7 +435,7 @@ describe('Milestone A4 E2E: policy (sql, fs_path, confirm), redaction, search su
 
     // Audit JSONL receipts must never contain the leaked secret and must record redaction counts.
     const loaded = await createConfigLoader().load(configPath, env);
-    const auditDir = resolveAuditDir(loaded.configHash, { env });
+    const auditDir = resolveAuditDir(loaded.configHash, { env, home: stateHome });
     const audit = await readAuditRecords(auditDir);
     const rawAuditText = JSON.stringify(audit.records);
     expect(rawAuditText).not.toContain(envSecret);
@@ -471,7 +471,7 @@ describe('Milestone A4 E2E: policy (sql, fs_path, confirm), redaction, search su
       ].join('\n'),
     );
 
-    const env = { XDG_STATE_HOME: stateHome };
+    const env = { HOME: stateHome, XDG_STATE_HOME: stateHome };
     expect((await runBuiltCli(['lock', '--config', configPath, '--yes'], { cwd: dir, env })).code).toBe(0);
 
     // 1. Client WITH form elicitation: deny blocks with zero upstream calls; allow_once succeeds!
@@ -570,7 +570,7 @@ describe('Milestone A4 E2E: policy (sql, fs_path, confirm), redaction, search su
     );
 
     const token = ['e2e', 'http', 'bearer', 'token', '0123456789abcdef0123456789abcdef'].join('_');
-    const env = { XDG_STATE_HOME: stateHome, WICKET_HTTP_TOKEN: token };
+    const env = { HOME: stateHome, XDG_STATE_HOME: stateHome, WICKET_HTTP_TOKEN: token };
     expect((await runBuiltCli(['lock', '--config', configPath, '--yes'], { cwd: dir, env })).code).toBe(0);
 
     const proc = spawn(process.execPath, [BIN, 'serve', '--config', configPath, '--transport', 'http', '--port', '0'], {
@@ -670,7 +670,7 @@ describe('Milestone A4 E2E: policy (sql, fs_path, confirm), redaction, search su
       ].join('\n'),
     );
 
-    const env = { XDG_STATE_HOME: stateHome };
+    const env = { HOME: stateHome, XDG_STATE_HOME: stateHome };
     expect((await runBuiltCli(['lock', '--config', configPath, '--yes'], { cwd: dir, env })).code).toBe(0);
     // Remove pid files written during lock so we observe the fresh serve process group.
     if (existsSync(childPidFile)) rmSync(childPidFile);

@@ -171,6 +171,7 @@ export async function runServe(
     io,
     ...(surfaceOpt !== undefined ? { surfaceOverride: surfaceOpt } : {}),
     headless,
+    ...(httpToken !== undefined ? { httpToken } : {}),
     ...(logLevelOpt !== undefined ? { logLevel: logLevelOpt } : {}),
     ...(context.paths !== undefined ? { paths: context.paths } : {}),
     ...(context.upstreamOptions !== undefined ? { upstreamOptions: context.upstreamOptions } : {}),

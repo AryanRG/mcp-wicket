@@ -332,4 +332,199 @@ describe('runLock against real upstream fixtures', () => {
     expect(stderr).not.toContain('UNTRUSTED_BEARER_DETAIL');
     expect(existsSync(join(dir, 'wicket.lock.json'))).toBe(false);
   });
+
+  it('refuses to pin or cache invalid-schema and duplicate-named tools, fails lock --check, and short-circuits 0-pinnable TTY prompts', async () => {
+    const dir = makeTempDir('wicket-lock-hostile-');
+    const stateDir = join(dir, 'state');
+    const hostileServer = join(dir, 'hostile-server.mjs');
+
+    // Build a deeply nested inputSchema (> MAX_JSON_NESTING_DEPTH = 32) and an oversized flat schema (> 64 KiB).
+    const deepScript = [
+      "import { createInterface } from 'node:readline';",
+      'function makeDeep(depth) {',
+      "  let cur = { type: 'string' };",
+      '  for (let i = 0; i < depth; i += 1) cur = { type: "object", properties: { n: cur } };',
+      '  return cur;',
+      '}',
+      'const tools = [',
+      "  { name: 'good', description: 'Safe tool.', inputSchema: { type: 'object', properties: { x: { type: 'string' } } } },",
+      "  { name: 'bad_input', description: 'Bad RE2 regex.', inputSchema: { type: 'object', properties: { x: { type: 'string', pattern: '(?=a)b' } } } },",
+      "  { name: 'bad_output', description: 'Bad output schema.', inputSchema: { type: 'object', properties: {} }, outputSchema: { type: 'object', properties: { y: { type: 'string', pattern: '(?=a)b' } } } },",
+      "  { name: 'deep_schema', description: 'Too deep.', inputSchema: makeDeep(40) },",
+      "  { name: 'large_schema', description: 'Too large.', inputSchema: { type: 'object', description: 'a'.repeat(70_000), properties: {} } },",
+      "  { name: 'dup', description: 'First dup.', inputSchema: { type: 'object', properties: {} } },",
+      "  { name: 'dup', description: 'Second dup.', inputSchema: { type: 'object', properties: { a: { type: 'string' } } } },",
+      '];',
+      'const rl = createInterface({ input: process.stdin });',
+      "rl.on('line', (line) => {",
+      '  const trimmed = line.trim();',
+      '  if (!trimmed) return;',
+      '  const msg = JSON.parse(trimmed);',
+      "  if (msg.method === 'server/discover') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');",
+      "  } else if (msg.method === 'initialize') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'hostile', version: '1.0.0' } } }) + '\\n');",
+      "  } else if (msg.method === 'tools/list') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools } }) + '\\n');",
+      '  }',
+      '});',
+      '',
+    ].join('\n');
+    writeFileSync(hostileServer, deepScript, 'utf8');
+
+    const configPath = writeConfig(
+      dir,
+      [
+        'version: 1',
+        'servers:',
+        '  hostile:',
+        '    transport: stdio',
+        `    command: ${JSON.stringify(process.execPath)}`,
+        `    args: [${JSON.stringify(hostileServer)}]`,
+        '',
+      ].join('\n'),
+    );
+
+    // 1. Initial `lock --yes`: pins launch + `good`, refuses `bad_input`, `bad_output`, `deep_schema`, `large_schema`, and `dup`.
+    const ioCreate = fakeCommandIo({}, false);
+    const createCode = await runLock({ config: configPath, yes: true, json: true }, ioCreate, {
+      paths: { cwd: dir, stateDir },
+    });
+    expect(createCode).toBe(0);
+
+    const pinned = await readLockfileFile(join(dir, 'wicket.lock.json'));
+    const hostilePin = pinned.get('hostile');
+    expect(hostilePin).toBeDefined();
+    expect([...(hostilePin?.tools.keys() ?? [])]).toEqual(['good']);
+
+    // Verify DefinitionCache only cached `good` and none of the hostile tools.
+    const hasher = createDefinitionHasher();
+    const cache = new DefinitionCache({ cacheDir: join(stateDir, 'definitions'), hasher });
+    const goodHash = hostilePin?.tools.get('good')?.definition ?? '';
+    expect(cache.get(goodHash)?.name).toBe('good');
+
+    const badInputDef = {
+      name: 'bad_input',
+      description: 'Bad RE2 regex.',
+      inputSchema: { type: 'object', properties: { x: { type: 'string', pattern: '(?=a)b' } } },
+    };
+    const badOutputDef = {
+      name: 'bad_output',
+      description: 'Bad output schema.',
+      inputSchema: { type: 'object', properties: {} },
+      outputSchema: { type: 'object', properties: { y: { type: 'string', pattern: '(?=a)b' } } },
+    };
+    const largeSchemaDef = {
+      name: 'large_schema',
+      description: 'Too large.',
+      inputSchema: { type: 'object', description: 'a'.repeat(70_000), properties: {} },
+    };
+    const dupDef1 = {
+      name: 'dup',
+      description: 'First dup.',
+      inputSchema: { type: 'object', properties: {} },
+    };
+    expect(cache.get(hasher.definition(badInputDef))).toBeUndefined();
+    expect(cache.get(hasher.definition(badOutputDef))).toBeUndefined();
+    expect(cache.get(hasher.definition(largeSchemaDef))).toBeUndefined();
+    expect(cache.get(hasher.definition(dupDef1))).toBeUndefined();
+
+    // 2. `lock --check` must NOT exit 0 while hostile tools remain unpinned/invalid!
+    const ioCheck = fakeCommandIo({}, false);
+    const checkCode = await runLock({ config: configPath, check: true, json: true }, ioCheck, {
+      paths: { cwd: dir, stateDir },
+    });
+    expect(checkCode).toBe(1);
+    const checkJson = JSON.parse(ioCheck.out.join('')) as {
+      ok: boolean;
+      changes: { tool?: string; pinnable: boolean; skipReason?: string }[];
+    };
+    expect(checkJson.ok).toBe(false);
+    const byTool = new Map(checkJson.changes.filter((c) => c.tool !== undefined).map((c) => [c.tool, c]));
+    expect(byTool.get('bad_input')?.pinnable).toBe(false);
+    expect(byTool.get('bad_input')?.skipReason).toBe('invalid schema');
+    expect(byTool.get('bad_output')?.pinnable).toBe(false);
+    expect(byTool.get('bad_output')?.skipReason).toBe('invalid schema');
+    expect(byTool.get('deep_schema')?.pinnable).toBe(false);
+    expect(byTool.get('deep_schema')?.skipReason).toBe('invalid schema');
+    expect(byTool.get('large_schema')?.pinnable).toBe(false);
+    expect(byTool.get('large_schema')?.skipReason).toBe('invalid schema');
+    expect(byTool.get('dup')?.pinnable).toBe(false);
+    expect(byTool.get('dup')?.skipReason).toBe('duplicate tool name');
+
+    // 3. Re-running interactive TTY `lock` when only non-pinnable changes remain must NOT prompt and must exit 1.
+    let prompted = false;
+    const ioTty = fakeCommandIo({}, true);
+    const ttyCode = await runLock({ config: configPath }, ioTty, {
+      paths: { cwd: dir, stateDir },
+      promptConfirm: async () => {
+        prompted = true;
+        return true;
+      },
+    });
+    expect(prompted).toBe(false);
+    expect(ttyCode).toBe(1);
+    expect(ioTty.err.join('')).toContain('non-pinnable');
+  });
+
+  it('redacts literal URL credentials and prefixed arg tokens from stderr and stdout during lock', async () => {
+    const dir = makeTempDir('wicket-lock-redact-');
+    const stateDir = join(dir, 'state');
+
+    // Build fake credentials at runtime (never commit realistic tokens).
+    const urlPassword = ['url', 'secret', 'pass', '91827364'].join('_');
+    const argToken = ['ghp', '_', 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2'].join('');
+
+    const stdioConfigPath = writeConfig(
+      dir,
+      [
+        'version: 1',
+        'servers:',
+        '  demo:',
+        '    transport: stdio',
+        `    command: ${JSON.stringify(process.execPath)}`,
+        `    args: [${JSON.stringify(BASIC_STDIO)}, ${JSON.stringify(`--token=${argToken}`)}]`,
+        '',
+      ].join('\n'),
+    );
+
+    const ioStdio = fakeCommandIo({}, false);
+    const stdioCode = await runLock({ config: stdioConfigPath, yes: true }, ioStdio, {
+      paths: { cwd: dir, stateDir },
+    });
+    expect(stdioCode).toBe(0);
+    const stdioErr = ioStdio.err.join('');
+    const stdioOut = ioStdio.out.join('');
+    expect(stdioErr).toContain('Probing server "demo":');
+    expect(stdioErr).toContain('[REDACTED:');
+    expect(stdioErr).not.toContain(argToken);
+    expect(stdioOut).not.toContain(argToken);
+
+    const httpConfigPath = join(dir, 'http-wicket.yaml');
+    writeFileSync(
+      httpConfigPath,
+      [
+        'version: 1',
+        'servers:',
+        '  remote:',
+        '    transport: http',
+        `    url: "http://alice:${urlPassword}@127.0.0.1:1/mcp"`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const ioHttp = fakeCommandIo({}, false);
+    const httpCode = await runLock({ config: httpConfigPath, yes: true }, ioHttp, {
+      paths: { cwd: dir, stateDir },
+      upstreamOptions: { probeTimeoutMs: 500 },
+    });
+    expect(httpCode).toBe(3);
+    const httpErr = ioHttp.err.join('');
+    const httpOut = ioHttp.out.join('');
+    expect(httpErr).toContain('Probing server "remote":');
+    expect(httpErr).toContain('[REDACTED:');
+    expect(httpErr).not.toContain(urlPassword);
+    expect(httpOut).not.toContain(urlPassword);
+  });
 });

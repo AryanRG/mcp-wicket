@@ -16,7 +16,7 @@ import { ConfigError, createConfigLoader } from '../config/index.js';
 import type { CommandIo, CommandModule, ExitCode } from '../contracts/cli.js';
 import type { LoadedConfig, ServerConfig } from '../contracts/config.js';
 import { WicketError } from '../contracts/errors.js';
-import type { LiveServer, LockChange, Lockfile, PinnedServer } from '../contracts/ports.js';
+import type { LiveServer, LockChange, Lockfile, PinnedServer, Redactor } from '../contracts/ports.js';
 import type { Json, ToolDefinition } from '../contracts/types.js';
 import {
   compareUtf16,
@@ -54,6 +54,7 @@ interface ServerErrorInfo {
 
 interface EnrichedChange {
   readonly change: LockChange;
+  readonly display: string;
   readonly warnings: readonly string[];
   readonly pinnable: boolean;
   readonly skipReason?: string;
@@ -82,12 +83,13 @@ function matchesAcceptTargets(change: LockChange, targets: readonly ParsedAccept
   return false;
 }
 
-function formatServerCommandLine(config: ServerConfig): string {
+function formatServerCommandLine(config: ServerConfig, redactor: Redactor): string {
+  const safe = (value: string): string => escapeForTerminal(redactor.text(value).value);
   if (config.transport === 'stdio') {
-    const argsText = config.unexpanded.args.map(escapeForTerminal).join(' ');
-    return argsText.length > 0 ? `${escapeForTerminal(config.command)} ${argsText}` : escapeForTerminal(config.command);
+    const argsText = config.unexpanded.args.map(safe).join(' ');
+    return argsText.length > 0 ? `${safe(config.command)} ${argsText}` : safe(config.command);
   }
-  return escapeForTerminal(config.unexpanded.url);
+  return safe(config.unexpanded.url);
 }
 
 function describeOfferedNonToolCapabilities(snapshot: UpstreamSnapshot): readonly string[] {
@@ -162,7 +164,7 @@ function formatReadableDiff(
     lines.push('');
   }
   for (const item of enriched) {
-    lines.push(item.change.display);
+    lines.push(item.display);
     for (const warning of item.warnings) {
       lines.push(`    warning: ${warning}`);
     }
@@ -184,7 +186,7 @@ function serializeChange(item: EnrichedChange): { readonly [k: string]: Json } {
     server: item.change.server,
     ...(item.change.tool !== undefined ? { tool: item.change.tool } : {}),
     kind: item.change.kind,
-    display: item.change.display,
+    display: item.display,
     warnings: [...item.warnings],
     pinnable: item.pinnable,
     ...(item.skipReason !== undefined ? { skipReason: item.skipReason } : {}),
@@ -354,8 +356,8 @@ export async function runLock(
       const serverConfig = loaded.config.servers.get(serverId);
       if (serverConfig === undefined) continue;
 
-      // Starting a stdio server runs third-party code: print command line first (design 4.5).
-      io.stderr(`Probing server "${serverId}": ${formatServerCommandLine(serverConfig)}\n`);
+      // Starting a stdio server runs third-party code: print redacted command line first (design 4.5).
+      io.stderr(`Probing server "${serverId}": ${formatServerCommandLine(serverConfig, runtime.redactor)}\n`);
 
       try {
         const { snapshot, live } = await runtime.upstreamManager.probeAndList(serverId, io.signal);
@@ -383,6 +385,9 @@ export async function runLock(
           io.stderr(`mcp-wicket lock: server "${serverId}" failed (${code}): ${safeMsg}\n`);
           serverErrors.push({ server: serverId, code, message: safeMsg });
         }
+      } finally {
+        // Close each untrusted upstream immediately after listing so child processes are not held open during TTY review.
+        await runtime.upstreamManager.close(serverId).catch(() => undefined);
       }
     }
 
@@ -402,23 +407,77 @@ export async function runLock(
       return 3;
     }
 
+    const duplicateNamesByServer = new Map<string, ReadonlySet<string>>();
+    const schemaViolationsByServer = new Map<string, ReadonlyMap<string, string>>();
+    for (const [serverId, live] of liveServers) {
+      const counts = new Map<string, number>();
+      for (const tool of live.tools) {
+        counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+      }
+      const duplicates = new Set<string>();
+      for (const [name, count] of counts) {
+        if (count > 1) duplicates.add(name);
+      }
+      duplicateNamesByServer.set(serverId, duplicates);
+
+      const violations = new Map<string, string>();
+      const snap = snapshots.get(serverId);
+      if (snap !== undefined) {
+        for (const violation of snap.schemaLimitViolations) {
+          violations.set(violation.tool, violation.reason);
+        }
+      }
+      schemaViolationsByServer.set(serverId, violations);
+    }
+
     const rawChanges = lockfile.diff(liveServers);
+    const changedToolKeys = new Set<string>();
 
     const enriched: EnrichedChange[] = rawChanges.map((change) => {
       const extraWarnings: string[] = [];
       let pinnable = true;
       let skipReason: string | undefined;
 
+      const display =
+        change.kind === 'launch' ? escapeForTerminal(runtime.redactor.text(change.display).value) : change.display;
+
       if (change.tool !== undefined && (change.kind === 'added' || change.kind === 'changed')) {
+        changedToolKeys.add(`${change.server}\0${change.tool}`);
+
         if (!TOOL_NAME_PATTERN.test(change.tool)) {
           pinnable = false;
           skipReason = 'invalid tool name';
         }
+        if (duplicateNamesByServer.get(change.server)?.has(change.tool) === true) {
+          pinnable = false;
+          skipReason = skipReason ?? 'duplicate tool name';
+        }
+        const limitViolation = schemaViolationsByServer.get(change.server)?.get(change.tool);
+        if (limitViolation !== undefined) {
+          pinnable = false;
+          skipReason = skipReason ?? 'invalid schema';
+          extraWarnings.push(`schema limit exceeded (tool will be quarantined): ${escapeForTerminal(limitViolation)}`);
+        }
+
         const liveTool = liveServers.get(change.server)?.tools.find((t) => t.name === change.tool);
         if (liveTool !== undefined) {
           const schemaCheck = runtime.schemaValidator.check(liveTool.inputSchema);
           if (!schemaCheck.ok) {
-            extraWarnings.push(`schema validation failed (tool will be quarantined): ${schemaCheck.reason}`);
+            pinnable = false;
+            skipReason = skipReason ?? 'invalid schema';
+            extraWarnings.push(
+              `schema validation failed (tool will be quarantined): ${escapeForTerminal(schemaCheck.reason)}`,
+            );
+          }
+          if (liveTool.outputSchema !== undefined) {
+            const outputSchemaCheck = runtime.schemaValidator.check(liveTool.outputSchema);
+            if (!outputSchemaCheck.ok) {
+              pinnable = false;
+              skipReason = skipReason ?? 'invalid schema';
+              extraWarnings.push(
+                `outputSchema validation failed (tool will be quarantined): ${escapeForTerminal(outputSchemaCheck.reason)}`,
+              );
+            }
           }
           const projected = projectToolDefinition(liveTool);
           if (projected === undefined) {
@@ -438,21 +497,80 @@ export async function runLock(
       const combinedWarnings = [...change.warnings, ...extraWarnings];
       return {
         change,
+        display,
         warnings: combinedWarnings,
         pinnable,
         ...(skipReason !== undefined ? { skipReason } : {}),
       };
     });
 
+    // Also flag any already-pinned live tool that violates schema validation or schema size/depth limits
+    // so `lock --check` never silently exits 0 for an invalid-schema tool.
+    for (const serverId of sortedServerIds) {
+      const live = liveServers.get(serverId);
+      if (live === undefined) continue;
+      const seen = new Set<string>();
+      const sortedTools = [...live.tools].sort((a, b) => compareUtf16(a.name, b.name));
+      for (const tool of sortedTools) {
+        if (seen.has(tool.name)) continue;
+        seen.add(tool.name);
+        if (changedToolKeys.has(`${serverId}\0${tool.name}`)) continue;
+
+        const warnings: string[] = [];
+        const limitViolation = schemaViolationsByServer.get(serverId)?.get(tool.name);
+        if (limitViolation !== undefined) {
+          warnings.push(`schema limit exceeded (tool will be quarantined): ${escapeForTerminal(limitViolation)}`);
+        }
+        const schemaCheck = runtime.schemaValidator.check(tool.inputSchema);
+        if (!schemaCheck.ok) {
+          warnings.push(
+            `schema validation failed (tool will be quarantined): ${escapeForTerminal(schemaCheck.reason)}`,
+          );
+        }
+        if (tool.outputSchema !== undefined) {
+          const outputSchemaCheck = runtime.schemaValidator.check(tool.outputSchema);
+          if (!outputSchemaCheck.ok) {
+            warnings.push(
+              `outputSchema validation failed (tool will be quarantined): ${escapeForTerminal(outputSchemaCheck.reason)}`,
+            );
+          }
+        }
+        if (warnings.length > 0) {
+          const syntheticDisplay = `~ ${escapeForTerminal(serverId)}.${escapeForTerminal(tool.name)} (invalid schema; tool will be quarantined)`;
+          enriched.push({
+            change: {
+              server: serverId,
+              tool: tool.name,
+              kind: 'changed',
+              display: syntheticDisplay,
+              warnings,
+            },
+            display: syntheticDisplay,
+            warnings,
+            pinnable: false,
+            skipReason: 'invalid schema',
+          });
+        }
+      }
+    }
+
     const cacheVerifiedLiveTools = (): void => {
       for (const [serverId, live] of liveServers) {
         const pinnedServer = lockfile.server(serverId);
         if (pinnedServer === undefined) continue;
+        const duplicates = duplicateNamesByServer.get(serverId);
+        const violations = schemaViolationsByServer.get(serverId);
         for (const tool of live.tools) {
+          if (duplicates?.has(tool.name) === true) continue;
+          if (violations?.has(tool.name) === true) continue;
           const pinnedTool = pinnedServer.tools.get(tool.name);
           if (pinnedTool === undefined) continue;
           const projected = projectToolDefinition(tool);
           if (projected === undefined) continue;
+          if (!runtime.schemaValidator.check(projected.inputSchema).ok) continue;
+          if (projected.outputSchema !== undefined && !runtime.schemaValidator.check(projected.outputSchema).ok) {
+            continue;
+          }
           try {
             if (runtime.hasher.definition(projected) === pinnedTool.definition) {
               runtime.definitionCache.put(projected);
@@ -528,6 +646,41 @@ export async function runLock(
       io.stdout(formatReadableDiff(enriched, isFirstLock, capabilityNotes));
     }
 
+    // Short-circuit when no selected change can be pinned so we never prompt "Accept 0 change(s)".
+    if (acceptedItems.length === 0) {
+      const reasons = [
+        ...new Set(
+          selected
+            .filter((item) => !item.pinnable && item.skipReason !== undefined)
+            .map((item) => item.skipReason as string),
+        ),
+      ];
+      const detail =
+        selected.length === 0
+          ? 'no changes matched the --accept selection'
+          : reasons.length > 0
+            ? `all ${String(selected.length)} change(s) are non-pinnable (${reasons.join(', ')})`
+            : 'no pinnable changes to apply';
+      io.stderr(`mcp-wicket lock: cannot update lockfile (${detail}); lockfile not modified.\n`);
+      if (jsonOutput) {
+        const payload: { readonly [k: string]: Json } = {
+          schemaVersion: 1,
+          mode: 'update',
+          ok: false,
+          updated: false,
+          firstLock: isFirstLock,
+          lockfile: lockfilePath,
+          servers: serializeServerSummaries(snapshots),
+          changes: enriched.map(serializeChange),
+          accepted: [],
+          skipped: skippedItems.map(serializeChange),
+          notes: [...capabilityNotes],
+        };
+        io.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+      }
+      return 1;
+    }
+
     let approved = yesMode || parsedAccept.length > 0;
     if (!approved) {
       if (!io.isTty || jsonOutput) {
@@ -561,30 +714,26 @@ export async function runLock(
       }
     }
 
-    let updated = false;
-    if (acceptedItems.length > 0) {
-      try {
-        await lockfile.write(acceptedItems.map((item) => item.change));
-        updated = true;
-      } catch (error) {
-        if (error instanceof LockfileError) {
-          io.stderr(`mcp-wicket lock: failed to write lockfile (${error.code}): ${escapeForTerminal(error.message)}\n`);
-          return 4;
-        }
-        throw error;
+    try {
+      await lockfile.write(acceptedItems.map((item) => item.change));
+    } catch (error) {
+      if (error instanceof LockfileError) {
+        io.stderr(`mcp-wicket lock: failed to write lockfile (${error.code}): ${escapeForTerminal(error.message)}\n`);
+        return 4;
       }
+      throw error;
     }
 
     cacheVerifiedLiveTools();
 
-    const readOnlySuggestions = isFirstLock && updated ? collectReadOnlyHints(liveServers, lockfile) : [];
+    const readOnlySuggestions = isFirstLock ? collectReadOnlyHints(liveServers, lockfile) : [];
 
     if (jsonOutput) {
       const payload: { readonly [k: string]: Json } = {
         schemaVersion: 1,
         mode: 'update',
         ok: true,
-        updated,
+        updated: true,
         firstLock: isFirstLock,
         lockfile: lockfilePath,
         servers: serializeServerSummaries(snapshots),
@@ -596,14 +745,10 @@ export async function runLock(
       };
       io.stdout(`${JSON.stringify(payload, null, 2)}\n`);
     } else {
-      if (updated) {
-        io.stdout(
-          `Updated ${escapeForTerminal(lockfilePath)} (${String(acceptedItems.length)} change(s) accepted` +
-            `${skippedItems.length > 0 ? `, ${String(skippedItems.length)} skipped` : ''}).\n`,
-        );
-      } else {
-        io.stdout('No pinnable changes matched the selection; lockfile not modified.\n');
-      }
+      io.stdout(
+        `Updated ${escapeForTerminal(lockfilePath)} (${String(acceptedItems.length)} change(s) accepted` +
+          `${skippedItems.length > 0 ? `, ${String(skippedItems.length)} skipped` : ''}).\n`,
+      );
       if (readOnlySuggestions.length > 0) {
         io.stdout(formatCommentedReadOnlySuggestions(readOnlySuggestions));
       }
