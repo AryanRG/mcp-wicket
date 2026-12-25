@@ -2,7 +2,7 @@
   <rect x="0.5" y="0.5" width="1199" height="329" rx="16" fill="#FAFBFD" stroke="#DCE3EC"/>
 
   <text x="48" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#0D9488">FAIL-CLOSED CALL PIPELINE</text>
-  <text x="48" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Every MCP tool call is verified, policy-checked, and audited before touching an upstream</text>
+  <text x="48" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Wicket checks the tool definition, arguments, and policy before forwarding an upstream tool call</text>
 
   
         <g>
@@ -21,7 +21,7 @@
           <text x="291" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#BE123C">02  PIN &amp; SCHEMA</text>
           <text x="291" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">RFC 8785 + Ajv</text>
           <line x1="291" y1="164" x2="455" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Verifies tool hash</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Drifted = quarantined</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Draft 2020-12 caps</text>
+          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Tool hash changes</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">quarantined by default</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Draft 2020-12 caps</text>
         </g>
             <line x1="476" y1="176" x2="492" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="496,176 489,171.5 489,180.5" fill="#64748B"/>
@@ -29,9 +29,9 @@
           <rect x="502" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.4"/>
           <rect x="502" y="92" width="196" height="4" rx="2" fill="#0D9488"/>
           <text x="518" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#0D9488">03  POLICY ENGINE</text>
-          <text x="518" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">Typed Validators</text>
+          <text x="518" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">SQL, fs_path, url</text>
           <line x1="518" y1="164" x2="682" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">fs_path, url, RE2JS</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">libpg-query WASM</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">deny &gt; confirm &gt; allow</text>
+          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">libpg-query + RE2JS</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">deny &gt; failed require</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">&gt; confirm &gt; allow</text>
         </g>
             <line x1="703" y1="176" x2="719" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="723,176 716,171.5 716,180.5" fill="#64748B"/>
@@ -41,7 +41,7 @@
           <text x="745" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#B45309">04  CONFIRMATION</text>
           <text x="745" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">Elicitation Gate</text>
           <line x1="745" y1="164" x2="909" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">One-time nonce</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">allow_once / session</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">--headless = deny</text>
+          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">One-time nonce</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#475569">allow_once / allow_session</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">--headless = deny</text>
         </g>
             <line x1="930" y1="176" x2="946" y2="176" stroke="#64748B" stroke-width="1.8"/>
             <polygon points="950,176 943,171.5 943,180.5" fill="#64748B"/>
@@ -55,5 +55,5 @@
         </g>
 
   <rect x="48" y="282" width="1104" height="30" rx="8" fill="#CCFBF1" stroke="#5EEAD4"/>
-  <text x="600" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#0D9488">Invariant: 0 upstream calls on deny, quarantine, invalid schema, missing confirmation, or pre-call receipt failure (audit.on_failure: deny)</text>
+  <text x="600" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#0D9488">A refusal before forwarding means zero upstream tool executions. This includes receipt failures with audit.on_failure: deny.</text>
 </svg>
