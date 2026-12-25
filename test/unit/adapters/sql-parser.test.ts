@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -60,6 +62,15 @@ describe('createSqlWorkerParser: real libpg-query worker', () => {
     expect((await disposable.parse('SELECT 1')).ok).toBe(true);
     await disposable.close();
     expect(await disposable.parse('SELECT 1')).toEqual({ ok: false, reason: 'unclear' });
+  });
+
+  it('verifies the libpg-query WASM glue never writes directly to fd 1', () => {
+    const require = createRequire(import.meta.url);
+    const glue = readFileSync(require.resolve('libpg-query/wasm/libpg-query.js'), 'utf8');
+    // Emscripten output goes through console.log and console.error, which the Worker captures.
+    expect(glue).not.toMatch(/writeSync/);
+    expect(glue).not.toMatch(/process\.stdout/);
+    expect(glue).toContain('var out=console.log.bind(console);var err=console.error.bind(console)');
   });
 });
 

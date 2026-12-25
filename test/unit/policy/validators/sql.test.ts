@@ -250,6 +250,82 @@ describe('validateSqlAst: roots, allowlist, functions and bounds', () => {
     ).toBe('fail');
   });
 
+  it('rejects schema-qualified or malformed operators in SortBy.useOp and SubLink.operName', () => {
+    const sortByAst = (useOp: Json): Json => ({
+      stmts: [{ stmt: { SelectStmt: { sortClause: [{ SortBy: { useOp } }] } } }],
+    });
+    const windowSortByAst = (useOp: Json): Json => ({
+      stmts: [
+        {
+          stmt: {
+            SelectStmt: {
+              targetList: [
+                {
+                  ResTarget: {
+                    val: {
+                      FuncCall: {
+                        funcname: [{ String: { sval: 'sum' } }],
+                        over: { orderClause: [{ SortBy: { useOp } }] },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    const subLinkAst = (operName: Json): Json => ({
+      stmts: [
+        {
+          stmt: {
+            SelectStmt: {
+              targetList: [
+                {
+                  ResTarget: {
+                    val: {
+                      SubLink: {
+                        operName,
+                        subselect: { SelectStmt: {} },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    expect(validateSqlAst(sortByAst([{ String: { sval: '<' } }]), check())).toBe('pass');
+    expect(validateSqlAst(sortByAst([{ String: { sval: 'evil_schema' } }, { String: { sval: '<' } }]), check())).toBe(
+      'fail',
+    );
+    expect(validateSqlAst(sortByAst([]), check())).toBe('fail');
+    expect(validateSqlAst(sortByAst('bad'), check())).toBe('fail');
+
+    expect(
+      validateSqlAst(windowSortByAst([{ String: { sval: 'evil_schema' } }, { String: { sval: '<' } }]), check()),
+    ).toBe('fail');
+
+    expect(validateSqlAst(subLinkAst([{ String: { sval: '=' } }]), check())).toBe('pass');
+    expect(validateSqlAst(subLinkAst([{ String: { sval: 'evil_schema' } }, { String: { sval: '=' } }]), check())).toBe(
+      'fail',
+    );
+    expect(validateSqlAst(subLinkAst([]), check())).toBe('fail');
+    expect(validateSqlAst(subLinkAst('bad'), check())).toBe('fail');
+  });
+
+  it('rejects unwrapped plain objects inside AST arrays while permitting empty NULL placeholders', () => {
+    expect(validateSqlAst({ stmts: [{ stmt: { SelectStmt: { targetList: [{ bad: 1 }] } } }] }, check())).toBe('fail');
+    expect(
+      validateSqlAst({ stmts: [{ stmt: { SelectStmt: { targetList: [{ ResTarget: {}, extra: 1 }] } } }] }, check()),
+    ).toBe('fail');
+    expect(validateSqlAst({ stmts: [{ stmt: { SelectStmt: { targetList: [{}] } } }] }, check())).toBe('pass');
+  });
+
   it('stops as unclear when MAX_AST_DEPTH or MAX_AST_NODES is exceeded', () => {
     let deep: Json = { A_Const: { ival: { ival: 1 } } };
     for (let i = 0; i < MAX_AST_DEPTH + 5; i += 1) {

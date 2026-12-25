@@ -34,21 +34,29 @@ interface CompiledExcludeGlob {
   readonly markedSeparate: PolicyPattern;
 }
 
-const excludeCache = new WeakMap<FsPathCheck, readonly CompiledExcludeGlob[]>();
+const excludeCache = new WeakMap<FsPathCheck, readonly CompiledExcludeGlob[] | null>();
 
 function compiledExcludesFor(check: FsPathCheck): readonly CompiledExcludeGlob[] | undefined {
   const cached = excludeCache.get(check);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) return cached ?? undefined;
   try {
-    const compiled = check.excludeGlobs.map((glob): CompiledExcludeGlob => ({
-      exact: compileGlob(glob),
-      plain: compileFoldedGlob(glob, foldText),
-      marked: compileMarkedGlob(glob),
-      markedSeparate: compileMarkedGlob(glob, true),
-    }));
+    const compiled: CompiledExcludeGlob[] = [];
+    for (const glob of check.excludeGlobs) {
+      if (glob === '' || glob.startsWith('/')) {
+        excludeCache.set(check, null);
+        return undefined;
+      }
+      compiled.push({
+        exact: compileGlob(glob),
+        plain: compileFoldedGlob(glob, foldText),
+        marked: compileMarkedGlob(glob),
+        markedSeparate: compileMarkedGlob(glob, true),
+      });
+    }
     excludeCache.set(check, compiled);
     return compiled;
   } catch {
+    excludeCache.set(check, null);
     return undefined;
   }
 }

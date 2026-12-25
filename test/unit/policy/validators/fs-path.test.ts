@@ -204,4 +204,13 @@ describe('validateFsPath: symlink resolution', () => {
     fs2.error('/work/base-err');
     expect(await validateFsPath('/work/site/index.html', check({ base: '/work/base-err' }), fs2)).toBe('unclear');
   });
+
+  it('fails closed as unclear when excludeGlobs contains an empty or absolute entry', async () => {
+    const fs = workSiteInspector();
+    expect(await validateFsPath('/work/site/index.html', check({ excludeGlobs: [''] }), fs)).toBe('unclear');
+    expect(await validateFsPath('/work/site/index.html', check({ excludeGlobs: ['/.env'] }), fs)).toBe('unclear');
+    expect(
+      await validateFsPath('/work/site/index.html', check({ excludeGlobs: ['**/.env*', '/private/**'] }), fs),
+    ).toBe('unclear');
+  });
 });

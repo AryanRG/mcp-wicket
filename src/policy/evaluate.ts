@@ -94,10 +94,17 @@ async function evaluateCondition(
       );
     } else {
       const results: PathResult[] = [];
+      let syncSettled: Finding | undefined;
       visitPath(path, args, (result) => {
+        const finding = findingWithoutValue(condition, result);
+        if (finding !== undefined && settles(finding, polarity, negated)) {
+          syncSettled = finding;
+          return false;
+        }
         results.push(result);
         return true;
       });
+      if (syncSettled !== undefined) return settled(syncSettled);
       for (const result of results) {
         const finding =
           findingWithoutValue(condition, result) ??

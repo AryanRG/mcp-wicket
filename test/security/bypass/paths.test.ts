@@ -2,7 +2,7 @@
  * Bypass regression suite for fs_path (design 6.6 and 8.2 bypass/paths).
  * Every denial asserts zero upstream calls through the real config loader and policy engine.
  */
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, it } from 'vitest';
@@ -133,8 +133,9 @@ describe('bypass/paths: real filesystem checks', () => {
 
   it('enforces the 40-hop symlink limit (40 passes, 41 denied)', async () => {
     const opened = await policies.open(fsPolicy(siteDir), { validators });
-    await opened.expectDecision('allow', { path: join(siteDir, 'hop40-1') });
-    await opened.expectDecision('deny', { path: join(siteDir, 'hop41-1') });
+    const realSiteDir = await realpath(siteDir);
+    await opened.expectDecision('allow', { path: join(realSiteDir, 'hop40-1') });
+    await opened.expectDecision('deny', { path: join(realSiteDir, 'hop41-1') });
   });
 
   it('denies paths through an unreadable directory or file used as a directory', async () => {

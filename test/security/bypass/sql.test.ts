@@ -166,6 +166,12 @@ describe('bypass/sql: functions, LATERAL, ROWS FROM and qualified operators', ()
       "SELECT * FROM ROWS FROM (lower('a'), pg_sleep(1)) AS r",
       'SELECT 1 OPERATOR(pg_catalog.+) 2',
       'SELECT a OPERATOR(myschema.===) b FROM t',
+      'SELECT a FROM t ORDER BY a USING OPERATOR(evil_schema.<)',
+      'SELECT a FROM t ORDER BY a USING OPERATOR(pg_catalog.<)',
+      'SELECT sum(a) OVER (ORDER BY a USING OPERATOR(evil_schema.<)) FROM t',
+      'SELECT 1 OPERATOR(evil_schema.=) ANY (SELECT 1)',
+      'SELECT 1 OPERATOR(evil_schema.=) ALL (SELECT 1)',
+      'SELECT 1 OPERATOR(pg_catalog.=) ANY (SELECT 1)',
     ];
     for (const sql of denied) {
       await opened.expectDecision('deny', { sql });
@@ -174,6 +180,8 @@ describe('bypass/sql: functions, LATERAL, ROWS FROM and qualified operators', ()
     await opened.expectDecision('allow', { sql: 'SELECT COUNT(*) FROM t' });
     await opened.expectDecision('allow', { sql: 'SELECT pg_catalog.count(*) FROM t' });
     await opened.expectDecision('allow', { sql: "SELECT * FROM t, LATERAL lower('A') AS l" });
+    await opened.expectDecision('allow', { sql: 'SELECT a FROM t ORDER BY a USING <' });
+    await opened.expectDecision('allow', { sql: 'SELECT 1 = ANY (SELECT 1)' });
   });
 
   it('respects allow_functions only for unqualified or pg_catalog-qualified calls', async () => {

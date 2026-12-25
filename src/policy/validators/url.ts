@@ -19,6 +19,7 @@ const DEFAULT_PORTS: Readonly<Record<string, number>> = {
 
 /** 0x00-0x20 (includes space, tab, LF, CR), 0x7F-0x9F, or backslash anywhere in the raw URL. */
 const RAW_FORBIDDEN = /[\p{Cc} \\]/u;
+const CONFIGURED_HOST_FORBIDDEN = /[/?#@%]/;
 const SCHEME_PREFIX = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//;
 const PORT_SUFFIX = /^:\d*$/;
 const IPV4_CANONICAL = /^\d+\.\d+\.\d+\.\d+$/;
@@ -30,20 +31,45 @@ type CompiledHost =
 const hostCache = new WeakMap<UrlCheck, readonly CompiledHost[] | null>();
 
 function normalizeConfiguredHost(configured: string): CompiledHost | undefined {
-  if (configured === '' || RAW_FORBIDDEN.test(configured)) return undefined;
+  if (
+    configured === '' ||
+    !withinInputLimit(configured) ||
+    isUnclearText(configured) ||
+    RAW_FORBIDDEN.test(configured)
+  ) {
+    return undefined;
+  }
   const wildcard = configured.startsWith('*.');
   const host = wildcard ? configured.slice(2) : configured;
-  if (host === '') return undefined;
-  let parsed: string;
+  if (host === '' || host.includes('*') || CONFIGURED_HOST_FORBIDDEN.test(host)) return undefined;
+  if (host.startsWith('[')) {
+    if (!host.endsWith(']')) return undefined;
+  } else if (host.includes(':')) {
+    return undefined;
+  }
+  let url: URL;
   try {
-    parsed = new URL(`https://${host}/`).hostname;
+    url = new URL(`https://${host}/`);
   } catch {
     return undefined;
   }
+  if (
+    url.port !== '' ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== ''
+  ) {
+    return undefined;
+  }
+  const parsed = url.hostname;
   if (parsed === '' || (!parsed.startsWith('[') && parsed.split('.').includes(''))) return undefined;
-  const isAddress = parsed.startsWith('[') || IPV4_CANONICAL.test(parsed);
-  if (isAddress) {
+  const isIpv6 = parsed.startsWith('[') && parsed.endsWith(']');
+  const isIpv4 = !isIpv6 && IPV4_CANONICAL.test(parsed);
+  if (isIpv6 || isIpv4) {
     if (wildcard || parsed !== host) return undefined;
+    if (isIpv6 && isEmbeddedIpv4Address(parsed)) return undefined;
     return { wildcard: false, exact: parsed };
   }
   return wildcard ? { wildcard: true, suffix: `.${parsed}` } : { wildcard: false, exact: parsed };
@@ -194,6 +220,7 @@ export function validateUrl(value: string, check: UrlCheck, polarity: Polarity):
 
   const host = parsed.hostname;
   if (host === '' || host.endsWith('.')) return 'unclear';
+  if (parsed.port === '0') return 'unclear';
 
   const isIpv6 = host.startsWith('[') && host.endsWith(']');
   const isIpv4 = !isIpv6 && IPV4_CANONICAL.test(host);

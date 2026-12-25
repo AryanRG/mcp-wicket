@@ -288,6 +288,12 @@ function checkFuncCall(node: JsonMap, allowFunctions: ReadonlySet<string>): 'pas
   return BUILTIN_PURE_FUNCTIONS.has(name) || allowFunctions.has(name) ? 'pass' : 'fail';
 }
 
+function checkUnqualifiedOperator(node: JsonMap, field: string): 'pass' | 'fail' {
+  if (!Object.hasOwn(node, field)) return 'pass';
+  const names = extractStringList(node[field]);
+  return names !== undefined && names.length === 1 ? 'pass' : 'fail';
+}
+
 function checkTypedNode(type: string, node: Json, allowFunctions: ReadonlySet<string>): 'pass' | 'fail' {
   if (!ALLOWED_NODES.has(type)) return 'fail';
   if (!isObject(node)) return 'fail';
@@ -296,13 +302,9 @@ function checkTypedNode(type: string, node: Json, allowFunctions: ReadonlySet<st
     return 'pass';
   }
   if (type === 'FuncCall') return checkFuncCall(node, allowFunctions);
-  if (type === 'A_Expr') {
-    if (Object.hasOwn(node, 'name')) {
-      const names = extractStringList(node['name']);
-      if (names === undefined || names.length !== 1) return 'fail';
-    }
-    return 'pass';
-  }
+  if (type === 'A_Expr') return checkUnqualifiedOperator(node, 'name');
+  if (type === 'SortBy') return checkUnqualifiedOperator(node, 'useOp');
+  if (type === 'SubLink') return checkUnqualifiedOperator(node, 'operName');
   if (type === 'SQLValueFunction') {
     const op = node['op'];
     return typeof op === 'string' && ALLOWED_SQL_VALUE_OPS.has(op) ? 'pass' : 'fail';
@@ -315,16 +317,18 @@ interface WalkFrame {
   readonly depth: number;
   /** True for array elements (NULL placeholders) and bodies of already-validated wrapped nodes (such as A_Star: {}). */
   readonly allowEmpty: boolean;
+  /** True when a non-empty object must be a single-key typed wrapper (root and array elements). */
+  readonly expectWrapped: boolean;
 }
 
 function walkAst(root: Json, allowFunctions: ReadonlySet<string>): Verdict {
-  const stack: WalkFrame[] = [{ value: root, depth: 0, allowEmpty: false }];
+  const stack: WalkFrame[] = [{ value: root, depth: 0, allowEmpty: false, expectWrapped: true }];
   let nodes = 0;
 
   while (stack.length > 0) {
     const frame = stack.pop();
     if (frame === undefined) break;
-    const { value, depth, allowEmpty } = frame;
+    const { value, depth, allowEmpty, expectWrapped } = frame;
     if (value === null || typeof value !== 'object') continue;
     nodes += 1;
     if (nodes > MAX_AST_NODES || depth > MAX_AST_DEPTH) return 'unclear';
@@ -332,7 +336,7 @@ function walkAst(root: Json, allowFunctions: ReadonlySet<string>): Verdict {
     if (Array.isArray(value)) {
       for (let i = value.length - 1; i >= 0; i -= 1) {
         const item = value[i];
-        if (item !== undefined) stack.push({ value: item, depth: depth + 1, allowEmpty: true });
+        if (item !== undefined) stack.push({ value: item, depth: depth + 1, allowEmpty: true, expectWrapped: true });
       }
       continue;
     }
@@ -349,20 +353,25 @@ function walkAst(root: Json, allowFunctions: ReadonlySet<string>): Verdict {
       const inner = value[first];
       if (inner === undefined) return 'fail';
       if (checkTypedNode(first, inner, allowFunctions) !== 'pass') return 'fail';
-      stack.push({ value: inner, depth: depth + 1, allowEmpty: true });
+      stack.push({ value: inner, depth: depth + 1, allowEmpty: true, expectWrapped: false });
       continue;
     }
+
+    if (expectWrapped) return 'fail';
 
     for (const key of keys) {
       if (isTypeKey(key)) return 'fail';
       const child = value[key];
       if (child === undefined || child === null || typeof child !== 'object') continue;
       let childAllowEmpty = false;
+      let childExpectWrapped = false;
       if (isObject(child)) {
         const childKeys = Object.keys(child);
         const childFirst = childKeys[0];
         const wrapped = childKeys.length === 1 && childFirst !== undefined && isTypeKey(childFirst);
-        if (!wrapped) {
+        if (wrapped) {
+          childExpectWrapped = true;
+        } else {
           const inlineType = INLINE_FIELDS[key];
           if (inlineType === undefined) return 'fail';
           if (checkTypedNode(inlineType, child, allowFunctions) !== 'pass') return 'fail';
@@ -370,7 +379,7 @@ function walkAst(root: Json, allowFunctions: ReadonlySet<string>): Verdict {
           childAllowEmpty = true;
         }
       }
-      stack.push({ value: child, depth: depth + 1, allowEmpty: childAllowEmpty });
+      stack.push({ value: child, depth: depth + 1, allowEmpty: childAllowEmpty, expectWrapped: childExpectWrapped });
     }
   }
   return 'pass';

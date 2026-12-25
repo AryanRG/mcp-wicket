@@ -163,4 +163,47 @@ describe('validateUrl: host normalization, wildcards and IP handling', () => {
     expect(validateUrl('https://m\u00fcnchen.de/', { hosts: ['m\u00fcnchen.de'] }, 'grant')).toBe('pass');
     expect(validateUrl('https://xn--mnchen-3ya.de/', { hosts: ['m\u00fcnchen.de'] }, 'grant')).toBe('pass');
   });
+
+  it('fails closed as unclear for malformed configured hosts passed directly to validateUrl', () => {
+    const malformedHosts = [
+      'api.example.com:8443',
+      '[::1]:8443',
+      'user@api.example.com',
+      'user:pass@api.example.com',
+      'api.example.com/v1',
+      'api.example.com?a=1',
+      'api.example.com#frag',
+      '%61pi.example.com',
+      'api\u200b.example.com',
+      'api\u202e.example.com',
+      '*.',
+      '*',
+      '*.*.example.com',
+      'a.*.example.com',
+      'a*.example.com',
+      'api.example.com.',
+      '0xa9fea9fe',
+      '[::ffff:169.254.169.254]',
+      '[::ffff:a9fe:a9fe]',
+      '[::169.254.169.254]',
+      '[::a9fe:a9fe]',
+      '[64:ff9b::1]',
+      '[2002:a9fe:a9fe::1]',
+    ];
+    for (const host of malformedHosts) {
+      expect(validateUrl('https://api.example.com/', { hosts: [host] }, 'grant'), host).toBe('unclear');
+      expect(validateUrl('https://api.example.com/', { hosts: [host] }, 'restrict'), host).toBe('unclear');
+    }
+  });
+
+  it('rejects explicit port 0 unconditionally as unclear even with ports: any', () => {
+    const urls = ['https://api.example.com:0/', 'https://api.example.com:00/'];
+    for (const url of urls) {
+      expect(validateUrl(url, { hosts: ['api.example.com'], ports: 'any' }, 'grant'), url).toBe('unclear');
+      expect(validateUrl(url, { hosts: ['api.example.com'], ports: 'any' }, 'restrict'), url).toBe('unclear');
+      expect(validateUrl(url, { hosts: ['api.example.com'] }, 'grant'), url).toBe('unclear');
+      expect(validateUrl(url, { hosts: ['api.example.com'] }, 'restrict'), url).toBe('unclear');
+      expect(validateUrl(url, { schemes: ['https'], ports: 'any' }, 'grant'), url).toBe('unclear');
+    }
+  });
 });
