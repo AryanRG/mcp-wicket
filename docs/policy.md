@@ -46,9 +46,9 @@ Key properties:
 - Conditions inside a single rule's `when` list are combined with logical AND. To express OR, write another rule.
 - `require` applies whenever its `tools` selector matches. It never grants access on its own.
 - An exception to a `deny` rule must be expressed in that `deny` rule's `when` conditions. An `allow` rule elsewhere cannot override a `deny`.
-- `effect: redact` affects tool results only and never changes the access decision.
+- `effect: redact` applies to matching tools' results, progress messages, and upstream JSON-RPC errors. It never changes the access decision.
 - `decidingRules` and `matched` are sorted by UTF-16 code units of the rule ID. `decidedBy` is `decidingRules[0]`, and its `reason` is shown to the model.
-- When `secrets.input` makes the outcome stricter than the policy rules did, `decidingRules` becomes `["secrets.input"]`. When both ask for confirmation, `secrets.input` is added to `confirmRules` and disables `allow_session`.
+- When `secrets.input` makes the outcome stricter than the policy rules did, `decidingRules` becomes `["secrets.input"]`. When both ask for confirmation, `secrets.input` joins both `decidingRules` and `confirmRules`. A secret-triggered confirmation disables `allow_session`.
 - Tool names in `tools` are matched exactly (including case) with glob wildcards `*` and `?`. Server IDs never contain dots, so canonical tool IDs always take the form `<server>.<tool>`.
 
 ---
@@ -69,7 +69,7 @@ Each condition specifies a `path` and exactly one operator.
 
 ### Missing and unclear values
 
-Uncertainty never grants access. Parse failures, wrong types, control characters, and exceeded limits are treated as **unclear**:
+Parse failures, wrong types, and exceeded evaluation limits are **unclear**. Character checks depend on the operator. For example, `fs_path` and `url` treat control characters as unclear. The `sql` validator checks for NUL bytes and enforces a byte limit before parsing the query and checking its PostgreSQL AST.
 
 | Situation                                    | `allow`          | `require`            | `deny` and `confirm` |
 | -------------------------------------------- | ---------------- | -------------------- | -------------------- |
@@ -106,7 +106,7 @@ For `equals`, `in`, `glob`, and their `not_*` counterparts, `mcp-wicket` also co
 - `deny` and `confirm`: positive operators use folded comparison; `not_*` operators use exact comparison.
 - `allow` and `require`: positive operators use exact comparison; `not_*` operators use folded comparison.
 
-`regex` and `not_regex` are never folded automatically (use `(?i)` explicitly when needed). Strings containing zero-width, bidirectional control, or Unicode tag characters are treated as unclear by all string operators. Prefer allowlists over denylists so lookalike characters from other scripts fail closed.
+`regex` and `not_regex` are never folded automatically (use `(?i)` explicitly when needed). For string inputs, `equals`, `in`, `glob`, `regex`, their `not_*` counterparts, `max_length`, `fs_path`, and `url` treat invisible characters such as zero-width spaces, bidirectional controls, and Unicode tags as unclear. The `sql` validator uses its own [SQL checks](#sql). Prefer allowlists so lookalike characters from other scripts fail closed.
 
 ---
 
@@ -215,7 +215,7 @@ How validation works:
 2. Parses the statement with `libpg-query` (PostgreSQL grammar in WebAssembly) inside a dedicated, replaceable worker thread with a 1-second timeout. Traps, worker exits, timeouts, and syntax errors fail closed.
 3. Requires **exactly one** top-level statement: `SelectStmt`, `ExplainStmt` wrapping a `SelectStmt` (only `costs`, `verbose`, and `format` options; `ANALYZE` is always rejected even as `ANALYZE false`), or `VariableShowStmt` if `allow_show: true`.
 4. Walks the AST iteratively (max 20,000 nodes, max depth 256) against an explicit **allowlist** of read-only node types, rejecting writes in CTEs, `SELECT INTO`, `COPY`, `CALL`, `DO`, `SET`, transactions, locking clauses (`FOR UPDATE`), and schema-qualified operators.
-5. Checks every `FuncCall` (including inside `LATERAL`, `RangeFunction`, and `ROWS FROM`): the schema must be absent or `pg_catalog`, and the exact lowercase function name must be in the built-in pure function allowlist or `allow_functions`. Dangerous `pg_catalog` functions (`pg_write_file`, `set_config`, `lo_import`, `query_to_xml`, `nextval`, `pg_advisory_lock`, `pg_sleep`, `pg_terminate_backend`) are rejected.
+5. Checks every `FuncCall`, including inside `LATERAL`, `RangeFunction`, and `ROWS FROM`. The schema must be absent or `pg_catalog`. The function name in the AST must match a built-in name or an entry in `allow_functions` exactly, including case. Functions such as `pg_write_file`, `set_config`, `lo_import`, `query_to_xml`, `nextval`, `pg_advisory_lock`, `pg_sleep`, and `pg_terminate_backend` are rejected by default.
 
 **Important database defense in depth:** views, casts, custom operators, and PostgreSQL method-syntax column expressions (`SELECT t.danger FROM tbl t`) can invoke database-side functions not visible in SQL syntax. Always pair `sql` rules with a read-only PostgreSQL role.
 
@@ -233,7 +233,7 @@ How validation works:
 
 - Uses RE2 search semantics (matches anywhere in strings) across tool result text, `structuredContent` values and keys, embedded resources, resource links, `_meta`, `annotations`, progress messages, and upstream JSON-RPC errors.
 - Matches are replaced with `[REDACTED:<name>]`.
-- Custom `effect: redact` rules remain active even if `secrets.results` is set to `allow` (which disables only the built-in secret detectors).
+- Custom rules remain active with `secrets.results: allow`. This setting disables built-in detectors for results and progress messages. Upstream JSON-RPC errors still use both built-in detectors and matching custom rules.
 
 ---
 
@@ -282,7 +282,7 @@ Each server ID matches `^[a-z][a-z0-9-]{0,23}$` (`wicket` is reserved):
 
 Environment expansion: `${VAR}` and `${VAR:-default}` expand once (without a shell) in `args`, `env`, `url`, and `headers`. Unset variables without a default fail `serve`, `lock`, and `budget`. Offline commands (`test` and `audit`) validate placeholder syntax strictly without requiring upstream `${VAR}` secrets to be exported in CI.
 
-Strict YAML validation: files over 1 MiB, symlinks, duplicate keys, unknown keys, custom YAML tags, merge keys (`<<`), duplicate rule IDs, empty `tools: []`, and empty `when: []` are rejected with line and column numbers.
+The configuration loader follows symlinks and requires the target to be a regular file. It rejects files over 1 MiB, duplicate keys, unknown keys, custom YAML tags, merge keys (`<<`), duplicate rule IDs, empty `tools: []`, and empty `when: []` with line and column numbers. The separate test-suite reader rejects symlinks to suite files where `O_NOFOLLOW` is available.
 
 ---
 
@@ -320,8 +320,10 @@ Using [examples/basic/wicket.yaml](../examples/basic/wicket.yaml):
 
 ### Running a suite in CI
 
+From the repository root after [building from source](../README.md#quickstart), run the example suite.
+
 ```bash
-npx mcp-wicket test \
+node dist/bin.js test \
   --config examples/basic/wicket.yaml \
   --suite examples/basic/wicket.test.yaml \
   --require-coverage
@@ -330,10 +332,10 @@ npx mcp-wicket test \
 Flags:
 
 - `--suite <path>`: run a YAML test suite (`version: 1`, optional `symlinks` virtual map, `cases` list).
-- `--require-coverage`: exit `1` if any configured rule was not matched by at least one test case, or if a rule tool selector matches nothing in the lockfile.
+- `--require-coverage` requires `--suite` and exits `1` if any rule has no matching case. With a usable lockfile, it also exits `1` if any tool selector matches no pinned tools. Without one, selector checks are skipped. A match on a `redact` rule covers its selector only. It does not test the resulting redaction.
 - `--require-schemas`: exit `1` if any case had its input schema check skipped because the local verified cache did not contain that tool's schema.
 - `--json`: emit machine-readable JSON with `schemaVersion: 1`.
-- `--tool <server.tool> --args '<json>'` (or `--args @call.json`): evaluate a single call and print a detailed rule-by-rule trace. Exits `0` whenever evaluation succeeds, regardless of the decision.
+- `--tool <server.tool> --args '<json>'` (or `--args @call.json`) prints a single-call trace. A successful evaluation exits `0` for `allow`, `confirm`, or `deny`, unless `--require-schemas` fails because the schema check was skipped (exit `1`). Use `--json` and read `decision` to check the offline policy outcome (the live pipeline separately applies `secrets.input`).
 
 ### Virtual symlinks in `tests.yaml`
 

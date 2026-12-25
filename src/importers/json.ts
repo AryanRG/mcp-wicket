@@ -357,6 +357,15 @@ function readStringMap(
   return out;
 }
 
+function jsonServerType(entry: Record<string, unknown>): string | undefined {
+  const type = typeof entry['type'] === 'string' ? entry['type'] : entry['transport'];
+  return typeof type === 'string' ? type.toLowerCase() : undefined;
+}
+
+function isDisabled(entry: Record<string, unknown>): boolean {
+  return entry['disabled'] === true || entry['enabled'] === false;
+}
+
 /** Parses one JSON server entry (used by Claude, Cursor, and generic JSON importers). */
 export function parseJsonServerEntry(
   rawName: string,
@@ -369,7 +378,7 @@ export function parseJsonServerEntry(
     warnings.push(`${sourceLabel}: skipped non-object server "${safeName}"`);
     return undefined;
   }
-  if (rawValue['disabled'] === true || rawValue['enabled'] === false) {
+  if (isDisabled(rawValue)) {
     warnings.push(`${sourceLabel}: skipped disabled server "${safeName}"`);
     return undefined;
   }
@@ -378,8 +387,13 @@ export function parseJsonServerEntry(
     return undefined;
   }
 
-  const rawType = typeof rawValue['type'] === 'string' ? rawValue['type'] : rawValue['transport'];
-  const typeStr = typeof rawType === 'string' ? rawType.toLowerCase() : undefined;
+  const typeStr = jsonServerType(rawValue);
+  if (typeStr === 'sse') {
+    warnings.push(
+      `${sourceLabel}: skipped server "${safeName}" with unsupported legacy SSE. It remains in the client outside wicket.`,
+    );
+    return undefined;
+  }
   const rawUrl = typeof rawValue['url'] === 'string' ? rawValue['url'] : rawValue['serverUrl'];
   const rawCommand = rawValue['command'];
 
@@ -387,7 +401,6 @@ export function parseJsonServerEntry(
     typeStr === 'http' ||
     typeStr === 'streamable-http' ||
     typeStr === 'streamablehttp' ||
-    typeStr === 'sse' ||
     (typeStr === undefined && typeof rawUrl === 'string' && typeof rawCommand !== 'string');
 
   if (isHttp) {
@@ -451,7 +464,10 @@ export interface CollectorState {
   readonly shadowed: ShadowedServer[];
   readonly warnings: string[];
   readonly usedIds: Set<string>;
-  readonly winningByRawName: Map<string, { readonly sourcePath: string; readonly scope: string }>;
+  readonly winningByRawName: Map<
+    string,
+    { readonly sourcePath: string; readonly scope: string; readonly imported: boolean }
+  >;
   readonly scopeOccurrences: { readonly rawName: string; readonly sourcePath: string; readonly scope: string }[];
 }
 
@@ -468,7 +484,7 @@ export function createCollectorState(): CollectorState {
 
 /**
  * Collects servers from one scope in precedence order.
- * Returns the raw names of servers that are present (and importable or shadowed) in this scope.
+ * Returns the raw names of servers imported from this scope.
  */
 export function collectJsonServers(
   serversObj: Record<string, unknown>,
@@ -482,7 +498,8 @@ export function collectJsonServers(
     if (rawName === '__proto__' || rawName === 'constructor' || rawName === 'prototype') continue;
 
     const existing = state.winningByRawName.get(rawName);
-    if (existing !== undefined) {
+    const legacySse = isRecord(rawValue) && jsonServerType(rawValue) === 'sse';
+    if (existing !== undefined && !legacySse) {
       // Skip self-entries silently from shadow reporting.
       if (isRecord(rawValue) && isWicketSelfEntry(rawName, rawValue)) continue;
       state.shadowed.push({
@@ -492,19 +509,26 @@ export function collectJsonServers(
         shadowedByPath: existing.sourcePath,
         shadowedByScope: existing.scope,
       });
-      state.scopeOccurrences.push({ rawName, sourcePath: scope.sourcePath, scope: scope.scope });
+      // Only remove shadowed duplicates when the winning server moved behind wicket.
+      if (existing.imported) state.scopeOccurrences.push({ rawName, ...scope });
       continue;
     }
 
     const parsed = parseJsonServerEntry(rawName, rawValue, state.warnings, label);
-    if (parsed === undefined) continue;
+    if (parsed === undefined) {
+      // An active SSE entry still wins in the client, even though wicket cannot proxy it.
+      if (legacySse && existing === undefined && !isDisabled(rawValue) && !isWicketSelfEntry(rawName, rawValue)) {
+        state.winningByRawName.set(rawName, { ...scope, imported: false });
+      }
+      continue;
+    }
 
     const id = normalizeServerId(rawName, state.usedIds);
     if (id !== rawName) {
       state.warnings.push(`renamed server "${escapeControl(rawName)}" to "${id}" to match wicket server ID rules`);
     }
 
-    state.winningByRawName.set(rawName, { sourcePath: scope.sourcePath, scope: scope.scope });
+    state.winningByRawName.set(rawName, { ...scope, imported: true });
     state.servers.push({
       rawName,
       id,

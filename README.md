@@ -12,7 +12,8 @@
 [![Node >=22.12](https://img.shields.io/badge/Node-%3E%3D22.12-14B8A6?style=flat-square&logo=nodedotjs)](https://nodejs.org/)
 [![MCP 2026-07-28 & Legacy](https://img.shields.io/badge/MCP-2026--07--28%20%26%20Legacy-0F172A?style=flat-square)](docs/clients.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2563EB?style=flat-square)](LICENSE)
-[![Zero Telemetry](https://img.shields.io/badge/model%20calls-none-64748B?style=flat-square)](#limitations)
+[![No model calls](https://img.shields.io/badge/model%20calls-none-64748B?style=flat-square)](#limitations)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AryanRG/mcp-wicket/blob/main/examples/colab-demo.ipynb)
 
 **[Quickstart](#quickstart) · [Call Pipeline](#fail-closed-call-pipeline) · [Token Budget](#token-budget-measurement) · [CLI Reference](#commands) · [Offline Example](#try-the-example-offline) · [Limitations](#limitations) · [Docs](#documentation)**
 
@@ -22,7 +23,7 @@
 
 Your agent can read the production database. Can it run `DELETE`? It can open pull requests. In which repositories?
 
-**`mcp-wicket`** is a local MCP proxy that checks every tool-call argument against a YAML policy you can review, version, and unit-test offline in CI, with zero upstream servers, zero network, and zero model calls.
+**`mcp-wicket`** is a local MCP proxy that checks tool-call arguments against a YAML policy. Review and version the policy alongside your code. You can test it offline in CI without upstream servers, API keys, or model calls.
 
 ```yaml
 - id: warehouse-read-only
@@ -32,25 +33,40 @@ Your agent can read the production database. Can it run `DELETE`? It can open pu
     - { path: sql, sql: { dialect: postgres, mode: read_only } }
 ```
 
-| Capability                 | What `mcp-wicket` enforces                                                                                                                                        |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Typed Argument Rules**   | Structural validators for PostgreSQL AST (`libpg-query` WASM worker), symlink-safe `fs_path`, strict `url`, globs, and linear-time `RE2JS` regex.                 |
-| **Rug-Pull Pinning**       | Pins tool schemas, launch specs, and server instructions with RFC 8785 SHA-256 hashes. Drifted or invalid tools are quarantined immediately (`TOOL_QUARANTINED`). |
-| **Offline Policy CI**      | Run `mcp-wicket test --require-coverage` in CI with virtual symlinks, zero live servers, and zero exported secrets.                                               |
-| **Context-Budget Surface** | Choose `direct` (for clients with native schema deferral) or `search` (4 compact meta-tools, 439 `o200k_base` tokens at start).                                   |
-| **Redacted Receipts**      | Layered known-value, format, and entropy redaction across tool results, dialogs, errors, and per-process `0600` JSONL audit logs.                                 |
+| Capability               | What `mcp-wicket` enforces                                                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Typed Argument Rules** | Structural validators for PostgreSQL AST (`libpg-query` WASM worker), symlink-safe `fs_path`, strict `url`, globs, and linear-time `RE2JS` regex.                                |
+| **Definition Pinning**   | RFC 8785 and SHA-256 pin tool definitions. New or changed tools are quarantined by default. With `unsafe: true`, setting `lock.on_change` to `warn` permits changed definitions. |
+| **Offline Policy CI**    | Run `mcp-wicket test --suite <path> --require-coverage` with virtual symlinks and no live servers or exported secrets.                                                           |
+| **Context Budget**       | Use `direct` for native schema deferral or `search` for four compact meta-tools. On the [150-tool fixture](#token-budget-measurement), search starts at 439 `o200k_base` tokens. |
+| **Redacted Receipts**    | Built-in detectors scan results, dialogs, errors, and per-process `0600` JSONL audit logs. Entropy checks apply to audit logs and dialogs by default.                            |
 
 ## Quickstart
 
+Until the first npm release, build from source on Linux or macOS. Use Node.js `^22.18.0 || ^24.11.0 || >=26.0.0` for the build and test fixtures. The packaged CLI requires Node.js `>=22.12`.
+
 ```bash
-npx mcp-wicket init --from cursor --write   # import existing client servers with secrets extracted to ${VAR}
-npx mcp-wicket lock                         # inspect upstream diffs and write RFC 8785 hashes to wicket.lock.json
-npx mcp-wicket budget                       # measure o200k_base tool-definition token cost per surface
+git clone https://github.com/AryanRG/mcp-wicket.git
+cd mcp-wicket
+npm ci --ignore-scripts
+npm run build
+node dist/bin.js --version
 ```
 
-No account, no telemetry, no model calls.
+You can now [try the example offline](#try-the-example-offline). To use your own servers, import an existing client configuration, such as Cursor's.
 
-`mcp-wicket` controls MCP calls that pass through it. It is not a sandbox: an agent with a shell can bypass it.
+```bash
+node dist/bin.js init --from cursor --write
+```
+
+Review the generated `wicket.yaml`. Export the values for its `${VAR}` placeholders in your shell before running `lock` or `budget`. Both commands connect to the configured servers. Review the definitions before accepting the lockfile.
+
+```bash
+node dist/bin.js lock
+node dist/bin.js budget
+```
+
+`mcp-wicket` needs no account, sends no telemetry, and makes no model calls. It controls only the MCP calls that pass through it. An agent with a shell can bypass the proxy. See [limitations](#limitations).
 
 ## Fail-closed call pipeline
 
@@ -77,16 +93,14 @@ Measured on the committed 150-tool fixture ([`test/fixtures/servers/large-catalo
 | `mcp-wicket`, `search` surface | **439**                 | **1,599**                           | **`-94.8%`** / **`-81.2%`** |
 | `mcp-wicket`, `direct` surface | 8,934                   | 8,934                               | `+4.9%` / `+4.9%`           |
 
-- **Against eager loading:** `surface: search` saves 8,074 tokens (94.8%) at session start and 6,914 tokens (81.2%) after 3 lookups.
-- **Against client-native deferral (est.):** `surface: search` saves 345 tokens (44.0%) at session start, but costs 652 more tokens (+68.8%) after 3 lookups because search and describe responses add discovery overhead.
+- Compared with eager loading, `surface: { mode: search }` saves 8,074 tokens (94.8%) at session start and 6,914 tokens (81.2%) after 3 lookups.
+- Compared with estimated client-native deferral, search saves 345 tokens (44.0%) at session start but costs 652 more tokens (+68.8%) after 3 lookups because search and describe responses add discovery overhead.
 
-**When to prefer `surface: direct`:** if your MCP client already defers tool schemas natively (such as Claude Code, Cursor, or Codex), use `surface: direct`. It exposes namespaced tool names (`server__tool`, deterministically shortened on length or collision limits), preserves client-native deferral and per-tool UI approvals, and still routes every call through wicket's policy, pinning, and redaction. Use `surface: search` when your client loads every tool schema eagerly up front, or when you use mixed models without reliable native deferral.
+Set `surface: { mode: direct }` in `wicket.yaml` if your client already defers tool schemas. Direct mode exposes namespaced tools (`server__tool`, shortened for length or collisions) and preserves per-tool approvals. Set `surface: { mode: search }` if your client loads every schema up front. Both modes enforce the same policy, pinning, and redaction.
 
-Reproduce these exact figures from a clean checkout:
+To reproduce these figures, [build from source](#quickstart) and run the local fixture from the repository root.
 
 ```bash
-npm ci --ignore-scripts
-npm run build
 node dist/bin.js budget --config test/fixtures/budget-large-catalog.yaml --calls 3
 ```
 
@@ -94,7 +108,7 @@ Eager cost counts compact JSON of `name`, `description`, and `inputSchema` only;
 
 ## Commands
 
-Requires Node.js `>=22.12` (Linux and macOS).
+For a [source build](#quickstart), use `node dist/bin.js` wherever the table shows `mcp-wicket`.
 
 | Command             | Purpose                                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -126,7 +140,7 @@ Each example includes a policy, an offline suite, and setup instructions.
 `mcp-wicket` checks MCP calls that pass through it. See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md) for the full threat model.
 
 - **Not a sandbox:** an agent with shell or file write access can run an upstream server directly, edit `wicket.yaml`, or read tokens from the client config. Keep `wicket.yaml` and `wicket.lock.json` outside writable workspace roots and use your client's controls for built-in tools.
-- **Server honesty:** pinning proves a tool's definition has not changed since approval. It does not prove the server's code behaves honestly.
+- **Server honesty:** pinning detects changes to a tool's declared definition. A server can change its behavior without changing that definition.
 - **Process privileges:** stdio servers run with your OS user permissions. `mcp-wicket` checks MCP calls, not system calls.
 - **Redaction coverage:** detectors find known configured values (and common encodings) and known token formats. They can miss split, encoded, binary, or unfamiliar secrets.
 - **Prompt injection:** tool results can contain prompt injection. Policy constrains later tool calls, not arbitrary prose.

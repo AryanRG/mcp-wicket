@@ -11,6 +11,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { main } from '../../../src/cli/index.ts';
 import { runInit } from '../../../src/cli/init.ts';
 import { createConfigLoader } from '../../../src/config/index.ts';
 import { VERSION } from '../../../src/version.ts';
@@ -203,6 +204,90 @@ describe('mcp-wicket init', () => {
   });
 
   describe('--write, --install, --force, and --restore', () => {
+    it('uses --config as the output path and rejects an explicit --output alongside it', async () => {
+      const input = join(cwd, 'servers.json');
+      const output = join(cwd, 'custom.yaml');
+      await writeFile(input, JSON.stringify({ servers: { local: { command: 'node' } } }));
+      const args = ['init', '--from', 'json', '--input', input, '--config', output, '--write'];
+      const conflict = fakeCommandIo({ HOME: home });
+      expect(await main([...args, '--output', join(cwd, 'other.yaml')], conflict)).toBe(2);
+      expect(conflict.err.join('')).toContain('--config');
+      expect(conflict.err.join('')).toContain('--output');
+      expect(await readdir(cwd)).toEqual(['servers.json']);
+
+      const sameFile = fakeCommandIo({ HOME: home });
+      expect(
+        await runInit({ from: 'json', input, config: input, write: true, force: true }, sameFile, { cwd, home }),
+      ).toBe(2);
+      expect(sameFile.err.join('')).toContain('cannot be the same as the client config file');
+
+      expect(await main(args, fakeCommandIo({ HOME: home }))).toBe(0);
+      expect(await readFile(output, 'utf8')).toContain('local:');
+    });
+
+    it.each(['mcpServers', 'servers'])(
+      'preserves an existing %s.wicket and the managed YAML even with --force',
+      async (key) => {
+        const input = join(cwd, 'client.json');
+        const secret = fakeSecret('managed');
+        const wicket = { command: 'npx', args: ['-y', `mcp-wicket@${VERSION}`, 'serve'], env: { TOKEN: secret } };
+        const original = JSON.stringify({
+          mcpServers: { fresh: { command: 'node' }, ...(key === 'mcpServers' ? { wicket } : {}) },
+          ...(key === 'servers' ? { servers: { wicket } } : {}),
+        });
+        const yamlPath = join(cwd, 'wicket.yaml');
+        const managed = 'version: 1\nservers:\n  original: { transport: stdio, command: node }\n';
+        await writeFile(input, original);
+        await writeFile(yamlPath, managed);
+        const io = fakeCommandIo({ HOME: home });
+        expect(await runInit({ from: 'json', input, install: true, force: true }, io, { cwd, home })).toBe(2);
+        expect(io.err.join('')).toContain('existing "wicket" entry');
+        expect(io.out.join('') + io.err.join('')).not.toContain(secret);
+        expect(await readFile(input, 'utf8')).toBe(original);
+        expect(await readFile(yamlPath, 'utf8')).toBe(managed);
+        expect((await readdir(cwd)).sort()).toEqual(['client.json', 'wicket.yaml']);
+      },
+    );
+
+    it('leaves legacy SSE entries in the client, including a shadowed secondary entry', async () => {
+      const input = join(cwd, 'client.json');
+      const legacy = { type: 'sse', url: 'https://legacy.example.com/sse' };
+      const modern = { type: 'streamable-http', url: 'https://modern.example.com/mcp' };
+      const secondary = { api: legacy, legacy: { command: 'node', args: ['shadowed.js'] } };
+      await writeFile(input, JSON.stringify({ mcpServers: { legacy, api: modern }, servers: secondary }));
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'json', input, install: true }, io, { cwd, home })).toBe(0);
+      expect(io.err.join('')).toContain('unsupported legacy SSE');
+      const yaml = await readFile(join(cwd, 'wicket.yaml'), 'utf8');
+      expect(yaml).toContain(modern.url);
+      expect(yaml).not.toContain(legacy.url);
+      expect(yaml).not.toContain('shadowed.js');
+      const updated = JSON.parse(await readFile(input, 'utf8')) as {
+        mcpServers: Record<string, unknown>;
+        servers: Record<string, unknown>;
+      };
+      expect(updated.mcpServers).toEqual({ legacy, wicket: expect.objectContaining({ command: 'npx' }) });
+      expect(updated.servers).toEqual(secondary);
+    });
+
+    it('keeps a project SSE server ahead of a same-named Claude user server on --install', async () => {
+      const projectPath = join(cwd, '.mcp.json');
+      const userPath = join(home, '.claude.json');
+      const api = { type: 'sse', url: 'https://legacy.example.com/sse' };
+      const userConfig = JSON.stringify({ mcpServers: { api: { command: 'node', args: ['user-api.js'] } } });
+      await writeFile(projectPath, JSON.stringify({ mcpServers: { api, docs: { command: 'node' } } }));
+      await writeFile(userPath, userConfig);
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'claude', install: true }, io, { cwd, home })).toBe(0);
+      expect(io.err.join('')).toContain('shadowed: server "api"');
+      const loaded = await createConfigLoader().load(join(cwd, 'wicket.yaml'), {});
+      expect([...loaded.config.servers.keys()]).toEqual(['docs']);
+      const updated = JSON.parse(await readFile(projectPath, 'utf8')) as { mcpServers: Record<string, unknown> };
+      expect(updated.mcpServers).toEqual({ api, wicket: expect.objectContaining({ command: 'npx' }) });
+      expect(await readFile(userPath, 'utf8')).toBe(userConfig);
+    });
+
     it('installs into .mcp.json with pinned version, moves secrets to wicket env, backs up 0600, and restores byte-identically', async () => {
       const token = fakeSecret('install');
       const mcpJsonPath = join(cwd, '.mcp.json');
@@ -244,7 +329,8 @@ describe('mcp-wicket init', () => {
         env: { AUTHORIZATION_TOKEN: token },
       });
 
-      // Output never leaked the secret value.
+      // Standalone commands need the name even after the value moves to the client.
+      expect(ioInstall.err.join('')).toMatch(/shell.*mcp-wicket lock.*mcp-wicket budget.*\n {2}AUTHORIZATION_TOKEN/);
       expect(ioInstall.out.join('') + ioInstall.err.join('')).not.toContain(token);
 
       // Restore round-trip is byte-identical.

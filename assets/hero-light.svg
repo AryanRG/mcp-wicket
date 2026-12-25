@@ -78,7 +78,7 @@
     <rect x="30" y="144" width="66" height="22" rx="6" fill="#FFE4E6" stroke="#FDA4AF"/>
     <text x="63" y="159" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#BE123C">DENY</text>
     <text x="108" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#0F172A">warehouse.query</text>
-    <text x="506" y="159" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#BE123C">0 upstream calls</text>
+    <text x="506" y="159" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#BE123C">0 upstream tool calls</text>
     <text x="30" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">sql: &quot;DELETE FROM orders WHERE id = 42&quot;  (write blocked)</text>
 
     <rect x="18" y="210" width="502" height="66" rx="9" fill="#F8FAFC" stroke="#F59E0B"/>
@@ -86,6 +86,6 @@
     <text x="63" y="237" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#B45309">CONFIRM</text>
     <text x="108" y="237" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#0F172A">github.create_pull_request</text>
     <text x="506" y="237" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#B45309">elicitation</text>
-    <text x="30" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">repo: &quot;org/app&quot;  (denied automatically in --headless)</text>
+    <text x="30" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">owner: other, repo: web, draft: true  (denied in --headless)</text>
   </g>
 </svg>
