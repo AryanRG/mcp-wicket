@@ -2,6 +2,7 @@
  * Security suite for secret redaction and audit receipt integrity (design 6.9, 6.10, 6.12, 8.2).
  * All fake secrets are constructed at runtime from parts.
  */
+import { execFileSync } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,13 +12,16 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   AuditWriteError,
   buildDecisionRecord,
+  canonicalJsonForDigest,
   createAuditWriter,
+  ensureSecureDir,
   formatAuditRecord,
   loadOrCreateHmacKey,
   readAuditRecords,
+  truncateAuditJsonStrings,
 } from '../../../src/audit/index.ts';
 import type { ConfiguredValue, RuleConfig } from '../../../src/contracts/config.ts';
-import type { CanonicalToolId, JsonObject, UpstreamResult } from '../../../src/contracts/types.ts';
+import type { CanonicalToolId, Json, JsonObject, UpstreamResult } from '../../../src/contracts/types.ts';
 import { createRedactor } from '../../../src/redaction/index.ts';
 
 const TOOL = (id: string): CanonicalToolId => id as CanonicalToolId;
@@ -242,6 +246,50 @@ describe('security: every detector on every surface (design 6.9, 8.2)', () => {
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     expect(JSON.stringify(res.value)).not.toContain(s.knownBearer);
   });
+
+  it('handles depth-5000 nested JSON across redactor and audit walkers without stack overflow', () => {
+    const depth = 5000;
+    const leafValue = `${'a'.repeat(300)}-${s.knownBearer}`;
+    const root: Record<string, Json> = {};
+    let cursor: Record<string, Json> = root;
+    for (let i = 0; i < depth; i += 1) {
+      const next: Record<string, Json> = {};
+      cursor['n'] = next;
+      cursor = next;
+    }
+    cursor['leaf'] = leafValue;
+
+    const foundInArgs = redactor.findInArgs(root);
+    expect(foundInArgs).toEqual([{ type: 'known-value', count: 1 }]);
+
+    const redactedArgs = redactor.args(root);
+    expect(redactedArgs.found).toEqual([{ type: 'known-value', count: 1 }]);
+    let checkCursor: Json = redactedArgs.value;
+    for (let i = 0; i < depth; i += 1) {
+      checkCursor = (checkCursor as JsonObject)['n'] as Json;
+    }
+    const redactedLeaf = (checkCursor as JsonObject)['leaf'];
+    expect(typeof redactedLeaf).toBe('string');
+    expect(redactedLeaf).not.toContain(s.knownBearer);
+    expect(redactedLeaf).toContain('[REDACTED:known-value]');
+
+    const redactedResult = redactor.result(TOOL('api.fetch'), {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: root,
+    });
+    expect(redactedResult.found).toEqual([{ type: 'known-value', count: 1 }]);
+
+    const canonical = canonicalJsonForDigest(root);
+    expect(canonical.startsWith('{"n":{"n":')).toBe(true);
+    expect(canonical.endsWith('}')).toBe(true);
+
+    const truncated = truncateAuditJsonStrings(redactedArgs.value, 64);
+    let truncCursor: Json = truncated;
+    for (let i = 0; i < depth; i += 1) {
+      truncCursor = (truncCursor as JsonObject)['n'] as Json;
+    }
+    expect(String((truncCursor as JsonObject)['leaf']).length).toBe(64);
+  });
 });
 
 describe('security: audit symlink refusal, permissions, and failure propagation (design 6.10)', () => {
@@ -354,5 +402,39 @@ describe('security: audit symlink refusal, permissions, and failure propagation 
     const formatted = formatAuditRecord(records[0] as NonNullable<(typeof records)[0]>);
     expect(formatted).not.toContain('\x1b');
     expect(formatted).toContain('\\u{1b}[31m');
+  });
+
+  it('refuses symlinked parent directories for both non-existent and existing targets', async () => {
+    const dir = await makeTempDir();
+    const realParent = join(dir, 'real-parent');
+    await mkdir(realParent, { mode: 0o700 });
+    await mkdir(join(realParent, 'existing-audit'), { mode: 0o700 });
+
+    const linkParent = join(dir, 'link-parent');
+    await symlink(realParent, linkParent);
+
+    await expect(ensureSecureDir(join(linkParent, 'new-audit'))).rejects.toThrow(AuditWriteError);
+    await expect(ensureSecureDir(join(linkParent, 'existing-audit'))).rejects.toThrow(AuditWriteError);
+  });
+
+  it('rejects oversized HMAC key files and non-regular FIFO files without blocking', async () => {
+    const dir = await makeTempDir();
+    const bigKey = join(dir, 'big-hmac.key');
+    await writeFile(bigKey, 'a'.repeat(2048), 'utf8');
+    await expect(loadOrCreateHmacKey(bigKey)).rejects.toThrow(AuditWriteError);
+
+    if (process.platform !== 'win32') {
+      const fifoKey = join(dir, 'fifo.key');
+      execFileSync('mkfifo', [fifoKey]);
+      await expect(loadOrCreateHmacKey(fifoKey)).rejects.toThrow(AuditWriteError);
+
+      const auditDir = join(dir, 'audit-fifo');
+      await mkdir(auditDir, { mode: 0o700 });
+      const fifoLog = join(auditDir, 'pipe.jsonl');
+      execFileSync('mkfifo', [fifoLog]);
+      const readRes = await readAuditRecords(auditDir);
+      expect(readRes.filesRead).toBe(0);
+      expect(readRes.records).toEqual([]);
+    }
   });
 });

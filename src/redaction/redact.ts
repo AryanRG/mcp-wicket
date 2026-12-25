@@ -56,6 +56,10 @@ export function truncateCodeUnits(text: string, maxChars: number): string {
   return text.slice(0, end);
 }
 
+function isJsonArray(value: Json | undefined): value is readonly Json[] {
+  return Array.isArray(value);
+}
+
 function isJsonObject(value: Json | undefined): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -73,6 +77,17 @@ function countsToSortedArray(counts: ReadonlyMap<string, number>): readonly Reda
   return [...counts.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([type, count]) => ({ type, count }));
+}
+
+/** True if `mimeType` specifies a non-textual binary type (excluding text/*, JSON, and XML). */
+function isNonTextualMimeType(mimeType: string): boolean {
+  const semi = mimeType.indexOf(';');
+  const essence = (semi === -1 ? mimeType : mimeType.slice(0, semi)).trim().toLowerCase();
+  if (essence === '') return false;
+  if (essence.startsWith('text/')) return false;
+  if (essence === 'application/json' || essence.endsWith('+json')) return false;
+  if (essence === 'application/xml' || essence.endsWith('+xml')) return false;
+  return true;
 }
 
 export interface RedactorOptions {
@@ -154,58 +169,208 @@ class RedactorImpl implements WicketRedactor {
     return '[REDACTED:sensitive-key]';
   }
 
-  #walkJson(value: Json, mode: ScanMode, counts: Map<string, number>): Json {
-    if (typeof value === 'string') {
-      return this.#scrubString(value, mode, counts);
+  #walkJson(root: Json, mode: ScanMode, counts: Map<string, number>): Json {
+    if (typeof root === 'string') {
+      return this.#scrubString(root, mode, counts);
     }
-    if (Array.isArray(value)) {
-      return value.map((item: Json) => this.#walkJson(item, mode, counts));
+    if (typeof root !== 'object' || root === null) {
+      return root;
     }
-    if (isJsonObject(value)) {
-      const out: Record<string, Json> = {};
-      for (const [rawKey, rawVal] of Object.entries(value)) {
-        const redactedKey = this.#scrubString(rawKey, mode, counts);
-        if (mode.useSensitiveKeys && isSensitiveName(rawKey)) {
-          if (typeof rawVal === 'string') {
-            setOwnJsonProp(out, redactedKey, this.#scrubSensitiveValue(rawVal, mode, counts));
-            continue;
-          }
-          if (Array.isArray(rawVal)) {
-            const redactedItems = rawVal.map((item: Json) =>
-              typeof item === 'string'
-                ? this.#scrubSensitiveValue(item, mode, counts)
-                : this.#walkJson(item, mode, counts),
-            );
-            setOwnJsonProp(out, redactedKey, redactedItems);
-            continue;
-          }
+
+    type WalkFrame =
+      | {
+          readonly kind: 'array';
+          readonly source: readonly Json[];
+          readonly target: Json[];
+          readonly sensitiveStrings: boolean;
+          index: number;
         }
-        setOwnJsonProp(out, redactedKey, this.#walkJson(rawVal, mode, counts));
-      }
-      return out;
+      | {
+          readonly kind: 'object';
+          readonly source: JsonObject;
+          readonly entries: readonly (readonly [string, Json])[];
+          readonly target: Record<string, Json>;
+          index: number;
+        };
+
+    const active = new WeakSet<object>();
+    const stack: WalkFrame[] = [];
+    let rootOut: Json;
+
+    if (isJsonArray(root)) {
+      const target: Json[] = new Array<Json>(root.length);
+      active.add(root);
+      stack.push({ kind: 'array', source: root, target, sensitiveStrings: false, index: 0 });
+      rootOut = target;
+    } else if (isJsonObject(root)) {
+      const target: Record<string, Json> = {};
+      active.add(root);
+      stack.push({ kind: 'object', source: root, entries: Object.entries(root), target, index: 0 });
+      rootOut = target;
+    } else {
+      return root;
     }
-    return value;
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame === undefined) break;
+
+      if (frame.kind === 'array') {
+        if (frame.index >= frame.source.length) {
+          stack.pop();
+          active.delete(frame.source);
+          continue;
+        }
+        const idx = frame.index;
+        frame.index += 1;
+        const item = frame.source[idx] as Json;
+        if (typeof item === 'string') {
+          frame.target[idx] = frame.sensitiveStrings
+            ? this.#scrubSensitiveValue(item, mode, counts)
+            : this.#scrubString(item, mode, counts);
+        } else if (isJsonArray(item)) {
+          if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+          active.add(item);
+          const childTarget: Json[] = new Array<Json>(item.length);
+          frame.target[idx] = childTarget;
+          stack.push({ kind: 'array', source: item, target: childTarget, sensitiveStrings: false, index: 0 });
+        } else if (isJsonObject(item)) {
+          if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+          active.add(item);
+          const childTarget: Record<string, Json> = {};
+          frame.target[idx] = childTarget;
+          stack.push({ kind: 'object', source: item, entries: Object.entries(item), target: childTarget, index: 0 });
+        } else {
+          frame.target[idx] = item;
+        }
+      } else {
+        if (frame.index >= frame.entries.length) {
+          stack.pop();
+          active.delete(frame.source);
+          continue;
+        }
+        const entry = frame.entries[frame.index];
+        frame.index += 1;
+        if (entry === undefined) continue;
+        const [rawKey, rawVal] = entry;
+        const redactedKey = this.#scrubString(rawKey, mode, counts);
+        const isSensitive = mode.useSensitiveKeys && isSensitiveName(rawKey);
+
+        if (typeof rawVal === 'string') {
+          const scrubbed = isSensitive
+            ? this.#scrubSensitiveValue(rawVal, mode, counts)
+            : this.#scrubString(rawVal, mode, counts);
+          setOwnJsonProp(frame.target, redactedKey, scrubbed);
+        } else if (isJsonArray(rawVal)) {
+          if (active.has(rawVal)) throw new TypeError('Converting circular structure to JSON');
+          active.add(rawVal);
+          const childTarget: Json[] = new Array<Json>(rawVal.length);
+          setOwnJsonProp(frame.target, redactedKey, childTarget);
+          stack.push({ kind: 'array', source: rawVal, target: childTarget, sensitiveStrings: isSensitive, index: 0 });
+        } else if (isJsonObject(rawVal)) {
+          if (active.has(rawVal)) throw new TypeError('Converting circular structure to JSON');
+          active.add(rawVal);
+          const childTarget: Record<string, Json> = {};
+          setOwnJsonProp(frame.target, redactedKey, childTarget);
+          stack.push({
+            kind: 'object',
+            source: rawVal,
+            entries: Object.entries(rawVal),
+            target: childTarget,
+            index: 0,
+          });
+        } else {
+          setOwnJsonProp(frame.target, redactedKey, rawVal);
+        }
+      }
+    }
+
+    return rootOut;
   }
 
-  #scanJsonOnly(value: Json, mode: ScanMode, counts: Map<string, number>): void {
-    if (typeof value === 'string') {
-      const spans = this.#findSpans(value, mode);
+  #scanJsonOnly(root: Json, mode: ScanMode, counts: Map<string, number>): void {
+    const scanString = (text: string): void => {
+      const spans = this.#findSpans(text, mode);
       if (spans.length === 0) return;
       for (const span of resolveSpans(spans)) {
         counts.set(span.type, (counts.get(span.type) ?? 0) + 1);
       }
+    };
+
+    if (typeof root === 'string') {
+      scanString(root);
       return;
     }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        this.#scanJsonOnly(item, mode, counts);
-      }
+    if (typeof root !== 'object' || root === null) {
       return;
     }
-    if (isJsonObject(value)) {
-      for (const [rawKey, rawVal] of Object.entries(value)) {
-        this.#scanJsonOnly(rawKey, mode, counts);
-        this.#scanJsonOnly(rawVal, mode, counts);
+
+    type ScanFrame =
+      | { readonly kind: 'array'; readonly source: readonly Json[]; index: number }
+      | {
+          readonly kind: 'object';
+          readonly source: JsonObject;
+          readonly entries: readonly (readonly [string, Json])[];
+          index: number;
+        };
+
+    const active = new WeakSet<object>();
+    const stack: ScanFrame[] = [];
+    if (isJsonArray(root)) {
+      active.add(root);
+      stack.push({ kind: 'array', source: root, index: 0 });
+    } else if (isJsonObject(root)) {
+      active.add(root);
+      stack.push({ kind: 'object', source: root, entries: Object.entries(root), index: 0 });
+    } else {
+      return;
+    }
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame === undefined) break;
+
+      if (frame.kind === 'array') {
+        if (frame.index >= frame.source.length) {
+          stack.pop();
+          active.delete(frame.source);
+          continue;
+        }
+        const item = frame.source[frame.index] as Json;
+        frame.index += 1;
+        if (typeof item === 'string') {
+          scanString(item);
+        } else if (Array.isArray(item)) {
+          if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+          active.add(item);
+          stack.push({ kind: 'array', source: item, index: 0 });
+        } else if (isJsonObject(item)) {
+          if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+          active.add(item);
+          stack.push({ kind: 'object', source: item, entries: Object.entries(item), index: 0 });
+        }
+      } else {
+        if (frame.index >= frame.entries.length) {
+          stack.pop();
+          active.delete(frame.source);
+          continue;
+        }
+        const entry = frame.entries[frame.index];
+        frame.index += 1;
+        if (entry === undefined) continue;
+        const [rawKey, rawVal] = entry;
+        scanString(rawKey);
+        if (typeof rawVal === 'string') {
+          scanString(rawVal);
+        } else if (Array.isArray(rawVal)) {
+          if (active.has(rawVal)) throw new TypeError('Converting circular structure to JSON');
+          active.add(rawVal);
+          stack.push({ kind: 'array', source: rawVal, index: 0 });
+        } else if (isJsonObject(rawVal)) {
+          if (active.has(rawVal)) throw new TypeError('Converting circular structure to JSON');
+          active.add(rawVal);
+          stack.push({ kind: 'object', source: rawVal, entries: Object.entries(rawVal), index: 0 });
+        }
       }
     }
   }
@@ -222,7 +387,7 @@ class RedactorImpl implements WicketRedactor {
     if (type === 'image' || type === 'audio') {
       unscanned = true;
       for (const [rawKey, rawVal] of Object.entries(item)) {
-        if (rawKey === 'data') {
+        if (rawKey === 'data' && typeof rawVal === 'string') {
           // Do not scan binary image/audio bytes.
           setOwnJsonProp(out, rawKey, rawVal);
           continue;
@@ -238,7 +403,7 @@ class RedactorImpl implements WicketRedactor {
         if (rawKey === 'resource' && isJsonObject(rawVal)) {
           const resOut: Record<string, Json> = {};
           for (const [rk, rv] of Object.entries(rawVal)) {
-            if (rk === 'blob') {
+            if (rk === 'blob' && typeof rv === 'string') {
               unscanned = true;
               setOwnJsonProp(resOut, rk, rv);
               continue;
@@ -263,9 +428,17 @@ class RedactorImpl implements WicketRedactor {
       return { item: out, unscanned: false };
     }
 
-    // Unknown or future content item type: mark binary data/blob fields unscanned, scan all other strings/keys.
+    // Unknown or future content item type: treat string `blob` as unscanned binary, and treat
+    // string `data` as unscanned binary only when a non-textual `mimeType` is present.
+    const rawMime = item['mimeType'];
+    const hasNonTextualMime = typeof rawMime === 'string' && isNonTextualMimeType(rawMime);
     for (const [rawKey, rawVal] of Object.entries(item)) {
-      if ((rawKey === 'data' || rawKey === 'blob') && typeof rawVal === 'string') {
+      if (rawKey === 'blob' && typeof rawVal === 'string') {
+        unscanned = true;
+        setOwnJsonProp(out, rawKey, rawVal);
+        continue;
+      }
+      if (rawKey === 'data' && typeof rawVal === 'string' && hasNonTextualMime) {
         unscanned = true;
         setOwnJsonProp(out, rawKey, rawVal);
         continue;

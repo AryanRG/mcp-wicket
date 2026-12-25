@@ -34,8 +34,10 @@ export type {
 export {
   formatAuditRecord,
   isDeniedRecord,
+  MAX_AUDIT_LINE_BYTES,
   parseAuditLine,
   parseSince,
+  READ_CHUNK_BYTES,
   readAuditRecords,
   summarizeAuditRecords,
   tailAuditRecords,

@@ -11,10 +11,10 @@
  */
 import { createHmac, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 
 import type { AuditConfig } from '../contracts/config.js';
 import type { AuditRecord, AuditWriter, RedactionCount, Redactor } from '../contracts/ports.js';
@@ -41,6 +41,7 @@ const CONFIRM_OUTCOME_SET: ReadonlySet<string> = new Set(CONFIRM_OUTCOME_CODES);
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 const HMAC_KEY_BYTES = 32;
+const MAX_HMAC_KEY_FILE_BYTES = 1024;
 const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_MAX_FILES = 10;
 
@@ -99,18 +100,107 @@ export function resolveHmacKeyPath(options: StatePathOptions = {}): string {
   return join(resolveStateDir(options), 'hmac.key');
 }
 
-/** Deterministic canonical JSON stringifier (sorted object keys) for HMAC digesting. */
-export function canonicalJsonForDigest(value: Json): string {
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJsonForDigest(item)).join(',')}]`;
+function isJsonArray(value: Json | undefined): value is readonly Json[] {
+  return Array.isArray(value);
+}
+
+function isJsonObject(value: Json | undefined): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Deterministic canonical JSON stringifier (sorted object keys, skipping undefined props) for HMAC digesting. */
+export function canonicalJsonForDigest(root: Json): string {
+  if (typeof root !== 'object' || root === null) {
+    return JSON.stringify(root);
   }
-  if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonForDigest(v)}`);
-    return `{${entries.join(',')}}`;
+
+  type CanonicalFrame =
+    | { readonly kind: 'array'; readonly source: readonly Json[]; index: number }
+    | {
+        readonly kind: 'object';
+        readonly source: JsonObject;
+        readonly entries: readonly (readonly [string, Json])[];
+        index: number;
+      };
+
+  const active = new WeakSet<object>();
+  const stack: CanonicalFrame[] = [];
+  const parts: string[] = [];
+
+  const sortedDefinedEntries = (obj: JsonObject): readonly (readonly [string, Json])[] =>
+    Object.entries(obj)
+      .filter((entry): entry is [string, Json] => entry[1] !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (isJsonArray(root)) {
+    active.add(root);
+    parts.push('[');
+    stack.push({ kind: 'array', source: root, index: 0 });
+  } else if (isJsonObject(root)) {
+    active.add(root);
+    parts.push('{');
+    stack.push({ kind: 'object', source: root, entries: sortedDefinedEntries(root), index: 0 });
+  } else {
+    return JSON.stringify(root);
   }
-  return JSON.stringify(value);
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame === undefined) break;
+
+    if (frame.kind === 'array') {
+      if (frame.index >= frame.source.length) {
+        parts.push(']');
+        stack.pop();
+        active.delete(frame.source);
+        continue;
+      }
+      if (frame.index > 0) parts.push(',');
+      const item = frame.source[frame.index];
+      frame.index += 1;
+      if (isJsonArray(item)) {
+        if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+        active.add(item);
+        parts.push('[');
+        stack.push({ kind: 'array', source: item, index: 0 });
+      } else if (isJsonObject(item)) {
+        if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+        active.add(item);
+        parts.push('{');
+        stack.push({ kind: 'object', source: item, entries: sortedDefinedEntries(item), index: 0 });
+      } else {
+        parts.push(item === undefined ? 'null' : JSON.stringify(item));
+      }
+    } else {
+      if (frame.index >= frame.entries.length) {
+        parts.push('}');
+        stack.pop();
+        active.delete(frame.source);
+        continue;
+      }
+      if (frame.index > 0) parts.push(',');
+      const entry = frame.entries[frame.index];
+      frame.index += 1;
+      if (entry === undefined) continue;
+      const [k, v] = entry;
+      parts.push(`${JSON.stringify(k)}:`);
+      if (isJsonArray(v)) {
+        if (active.has(v)) throw new TypeError('Converting circular structure to JSON');
+        active.add(v);
+        parts.push('[');
+        stack.push({ kind: 'array', source: v, index: 0 });
+      } else if (isJsonObject(v)) {
+        if (active.has(v)) throw new TypeError('Converting circular structure to JSON');
+        active.add(v);
+        parts.push('{');
+        stack.push({ kind: 'object', source: v, entries: sortedDefinedEntries(v), index: 0 });
+      } else {
+        parts.push(JSON.stringify(v));
+      }
+    }
+  }
+
+  return parts.join('');
 }
 
 /** Computes `"hmac-sha256:<hex>"` over the canonical JSON form of `args`. */
@@ -120,27 +210,108 @@ export function computeArgsDigest(args: Json, key: Uint8Array): string {
   return `hmac-sha256:${digest}`;
 }
 
-function isJsonObject(value: Json): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function setOwnJsonProp(target: Record<string, Json>, key: string, value: Json): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  } else {
+    target[key] = value;
+  }
 }
 
 /** Truncates every string value inside a JSON structure to `maxChars` without mutating the input. */
-export function truncateAuditJsonStrings(value: Json, maxChars: number = MAX_AUDIT_ARG_STRING_CHARS): Json {
-  if (typeof value === 'string') return truncateCodeUnits(value, maxChars);
-  if (Array.isArray(value)) return value.map((item: Json) => truncateAuditJsonStrings(item, maxChars));
-  if (typeof value === 'object' && value !== null) {
-    const out: Record<string, Json> = {};
-    for (const [k, v] of Object.entries(value)) {
-      const truncatedVal = truncateAuditJsonStrings(v, maxChars);
-      if (k === '__proto__') {
-        Object.defineProperty(out, k, { value: truncatedVal, enumerable: true, writable: true, configurable: true });
+export function truncateAuditJsonStrings(root: Json, maxChars: number = MAX_AUDIT_ARG_STRING_CHARS): Json {
+  if (typeof root === 'string') return truncateCodeUnits(root, maxChars);
+  if (typeof root !== 'object' || root === null) return root;
+
+  type TruncateFrame =
+    | { readonly kind: 'array'; readonly source: readonly Json[]; readonly target: Json[]; index: number }
+    | {
+        readonly kind: 'object';
+        readonly source: JsonObject;
+        readonly entries: readonly (readonly [string, Json])[];
+        readonly target: Record<string, Json>;
+        index: number;
+      };
+
+  const active = new WeakSet<object>();
+  const stack: TruncateFrame[] = [];
+  let rootOut: Json;
+
+  if (isJsonArray(root)) {
+    active.add(root);
+    const target: Json[] = new Array<Json>(root.length);
+    stack.push({ kind: 'array', source: root, target, index: 0 });
+    rootOut = target;
+  } else if (isJsonObject(root)) {
+    active.add(root);
+    const target: Record<string, Json> = {};
+    stack.push({ kind: 'object', source: root, entries: Object.entries(root), target, index: 0 });
+    rootOut = target;
+  } else {
+    return root;
+  }
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame === undefined) break;
+
+    if (frame.kind === 'array') {
+      if (frame.index >= frame.source.length) {
+        stack.pop();
+        active.delete(frame.source);
+        continue;
+      }
+      const idx = frame.index;
+      frame.index += 1;
+      const item = frame.source[idx] as Json;
+      if (typeof item === 'string') {
+        frame.target[idx] = truncateCodeUnits(item, maxChars);
+      } else if (Array.isArray(item)) {
+        if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+        active.add(item);
+        const childTarget: Json[] = new Array<Json>(item.length);
+        frame.target[idx] = childTarget;
+        stack.push({ kind: 'array', source: item, target: childTarget, index: 0 });
+      } else if (isJsonObject(item)) {
+        if (active.has(item)) throw new TypeError('Converting circular structure to JSON');
+        active.add(item);
+        const childTarget: Record<string, Json> = {};
+        frame.target[idx] = childTarget;
+        stack.push({ kind: 'object', source: item, entries: Object.entries(item), target: childTarget, index: 0 });
       } else {
-        out[k] = truncatedVal;
+        frame.target[idx] = item;
+      }
+    } else {
+      if (frame.index >= frame.entries.length) {
+        stack.pop();
+        active.delete(frame.source);
+        continue;
+      }
+      const entry = frame.entries[frame.index];
+      frame.index += 1;
+      if (entry === undefined) continue;
+      const [k, v] = entry;
+      if (typeof v === 'string') {
+        setOwnJsonProp(frame.target, k, truncateCodeUnits(v, maxChars));
+      } else if (Array.isArray(v)) {
+        if (active.has(v)) throw new TypeError('Converting circular structure to JSON');
+        active.add(v);
+        const childTarget: Json[] = new Array<Json>(v.length);
+        setOwnJsonProp(frame.target, k, childTarget);
+        stack.push({ kind: 'array', source: v, target: childTarget, index: 0 });
+      } else if (isJsonObject(v)) {
+        if (active.has(v)) throw new TypeError('Converting circular structure to JSON');
+        active.add(v);
+        const childTarget: Record<string, Json> = {};
+        setOwnJsonProp(frame.target, k, childTarget);
+        stack.push({ kind: 'object', source: v, entries: Object.entries(v), target: childTarget, index: 0 });
+      } else {
+        setOwnJsonProp(frame.target, k, v);
       }
     }
-    return out;
   }
-  return value;
+
+  return rootOut;
 }
 
 /** True if `value` is one of the exact confirmation outcome codes from design 6.10. */
@@ -204,83 +375,161 @@ function noFollowFlag(): number {
   return (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
 }
 
+function directoryFlag(): number {
+  return (constants as Partial<typeof constants>).O_DIRECTORY ?? 0;
+}
+
+function nonBlockFlag(): number {
+  return (constants as Partial<typeof constants>).O_NONBLOCK ?? 0;
+}
+
+const OS_SYMLINK_ANCESTORS = new Set(['/tmp', '/var', '/etc', '/var/tmp', '/var/run', '/var/lock']);
+
+function buildPathPrefixes(absPath: string): string[] {
+  const prefixes: string[] = [];
+  let cur = absPath;
+  while (true) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    prefixes.push(cur);
+    cur = parent;
+  }
+  prefixes.reverse();
+  return prefixes;
+}
+
+function isSameOrAncestorPath(ancestor: string, descendant: string): boolean {
+  if (ancestor === descendant) return true;
+  const prefix = ancestor.endsWith(sep) ? ancestor : `${ancestor}${sep}`;
+  return descendant.startsWith(prefix);
+}
+
+function isAllowedOsSymlinkAncestor(seg: string, trustedBase: string | undefined): boolean {
+  if (trustedBase !== undefined) {
+    const absBase = resolve(trustedBase);
+    if (seg !== absBase && isSameOrAncestorPath(seg, absBase)) return true;
+    if (seg === absBase && OS_SYMLINK_ANCESTORS.has(seg)) return true;
+    return false;
+  }
+  if (OS_SYMLINK_ANCESTORS.has(seg)) return true;
+  if (isSameOrAncestorPath(seg, resolve(tmpdir()))) return true;
+  if (isSameOrAncestorPath(seg, resolve(homedir()))) return true;
+  return false;
+}
+
+async function openAndVerifyDirDescriptor(seg: string, tightenPerms: boolean): Promise<void> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(seg, constants.O_RDONLY | directoryFlag() | noFollowFlag());
+    const st = await handle.stat();
+    if (!st.isDirectory()) {
+      throw new AuditWriteError('audit directory component is not a directory');
+    }
+    if (tightenPerms) {
+      await handle.chmod(DIR_MODE);
+    }
+  } catch (error) {
+    if (error instanceof AuditWriteError) throw error;
+    const code = getErrnoCode(error);
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      throw new AuditWriteError('audit directory component must not be a symlink or non-directory', error);
+    }
+    throw new AuditWriteError('cannot verify or set permissions on audit directory', error);
+  } finally {
+    if (handle !== undefined) await handle.close();
+  }
+}
+
 /**
  * Ensures `dirPath` exists as a real directory (not a symlink) with mode 0700.
- * Any newly created directories are also created with mode 0700 and checked against symlinks.
+ * Walks components top-down, rejecting symlinks at or below the trusted boundary while still
+ * allowing OS-managed ancestor symlinks (such as `/tmp` -> `/private/tmp` on macOS).
+ * Each created or target directory is verified and chmodded on an open `O_DIRECTORY | O_NOFOLLOW`
+ * descriptor to eliminate symlink TOCTOU races.
  */
-export async function ensureSecureDir(dirPath: string): Promise<void> {
+export async function ensureSecureDir(dirPath: string, trustedBase?: string): Promise<void> {
   const abs = resolve(dirPath);
+  const prefixes = buildPathPrefixes(abs);
 
-  // Find the nearest existing ancestor so we can create missing segments one by one with mode 0700.
-  const toCreate: string[] = [];
-  let cursor = abs;
-  while (true) {
+  for (let i = 0; i < prefixes.length; i += 1) {
+    const seg = prefixes[i];
+    if (seg === undefined) continue;
+    const isTarget = i === prefixes.length - 1;
+    const allowOsSymlink = !isTarget && isAllowedOsSymlinkAncestor(seg, trustedBase);
+
+    let handle: FileHandle | undefined;
+    let needsCreate = false;
     try {
-      const st = await lstat(cursor);
-      if (st.isSymbolicLink()) {
-        // Only reject when the target directory itself (or one of the directories inside the creation
-        // chain) is a symlink. Note that on macOS `/tmp` is a symlink to `/private/tmp`, which is an
-        // existing system ancestor rather than the target audit directory.
-        if (cursor === abs) {
-          throw new AuditWriteError('audit directory must not be a symlink');
-        }
-        break;
-      }
+      handle = await open(seg, constants.O_RDONLY | directoryFlag() | noFollowFlag());
+      const st = await handle.stat();
       if (!st.isDirectory()) {
-        throw new AuditWriteError('audit directory path is not a directory');
+        throw new AuditWriteError('audit directory component is not a directory');
       }
-      break;
+      if (isTarget) {
+        await handle.chmod(DIR_MODE);
+      }
     } catch (error) {
       if (error instanceof AuditWriteError) throw error;
-      if (getErrnoCode(error) !== 'ENOENT') {
+      const code = getErrnoCode(error);
+      if (code === 'ENOENT') {
+        needsCreate = true;
+      } else if ((code === 'ELOOP' || code === 'ENOTDIR') && allowOsSymlink) {
+        let osHandle: FileHandle | undefined;
+        try {
+          osHandle = await open(seg, constants.O_RDONLY | directoryFlag());
+          const osStat = await osHandle.stat();
+          if (!osStat.isDirectory()) {
+            throw new AuditWriteError('audit directory ancestor is not a directory');
+          }
+        } catch (osErr) {
+          if (osErr instanceof AuditWriteError) throw osErr;
+          throw new AuditWriteError('audit directory ancestor is not a directory', osErr);
+        } finally {
+          if (osHandle !== undefined) await osHandle.close();
+        }
+      } else if (code === 'ELOOP' || code === 'ENOTDIR') {
+        throw new AuditWriteError('audit directory component must not be a symlink or non-directory', error);
+      } else if (code === 'EACCES' && !isTarget) {
+        // Execute-only ancestor directories cannot be opened O_RDONLY; still reject symlinks via lstat.
+        const st = await lstat(seg).catch((statErr: unknown) => {
+          throw new AuditWriteError('cannot inspect audit directory ancestor', statErr);
+        });
+        if (st.isSymbolicLink() && !allowOsSymlink) {
+          throw new AuditWriteError('audit directory ancestor must not be a symlink');
+        }
+        if (!st.isSymbolicLink() && !st.isDirectory()) {
+          throw new AuditWriteError('audit directory ancestor is not a directory');
+        }
+      } else {
         throw new AuditWriteError('cannot inspect audit directory', error);
       }
-      toCreate.push(cursor);
-      const parent = dirname(cursor);
-      if (parent === cursor) break;
-      cursor = parent;
+    } finally {
+      if (handle !== undefined) await handle.close();
     }
-  }
 
-  for (let i = toCreate.length - 1; i >= 0; i -= 1) {
-    const seg = toCreate[i];
-    if (seg === undefined) continue;
-    try {
-      await mkdir(seg, { mode: DIR_MODE });
-    } catch (error) {
-      if (getErrnoCode(error) !== 'EEXIST') {
-        throw new AuditWriteError('cannot create audit directory', error);
+    if (needsCreate) {
+      try {
+        await mkdir(seg, { mode: DIR_MODE });
+      } catch (error) {
+        if (getErrnoCode(error) !== 'EEXIST') {
+          throw new AuditWriteError('cannot create audit directory', error);
+        }
       }
+      await openAndVerifyDirDescriptor(seg, true);
     }
-    const st = await lstat(seg);
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new AuditWriteError('audit directory component is a symlink or not a directory');
-    }
-    await chmod(seg, DIR_MODE);
-  }
-
-  // Final verification on the target directory itself.
-  const finalStat = await lstat(abs);
-  if (finalStat.isSymbolicLink()) {
-    throw new AuditWriteError('audit directory must not be a symlink');
-  }
-  if (!finalStat.isDirectory()) {
-    throw new AuditWriteError('audit directory path is not a directory');
-  }
-  try {
-    await chmod(abs, DIR_MODE);
-  } catch (error) {
-    throw new AuditWriteError('cannot set permissions on audit directory', error);
   }
 }
 
 async function readExistingHmacKey(keyPath: string): Promise<Buffer | undefined> {
   let handle: FileHandle | undefined;
   try {
-    handle = await open(keyPath, constants.O_RDONLY | noFollowFlag());
+    handle = await open(keyPath, constants.O_RDONLY | noFollowFlag() | nonBlockFlag());
     const st = await handle.stat();
     if (!st.isFile()) {
       throw new AuditWriteError('HMAC key path is not a regular file');
+    }
+    if (st.size > MAX_HMAC_KEY_FILE_BYTES) {
+      throw new AuditWriteError('HMAC key file exceeds maximum allowed size');
     }
     const content = await handle.readFile({ encoding: 'utf8' });
     const hex = content.trim();
@@ -395,7 +644,6 @@ class FileAuditWriterImpl implements FileAuditWriter {
   #currentFilePath: string | undefined;
   #currentBytes = 0;
   #fileSeq = 0;
-  #dirVerified = false;
   #queue: Promise<void> = Promise.resolve();
 
   constructor(options: FileAuditWriterOptions) {
@@ -489,18 +737,7 @@ class FileAuditWriterImpl implements FileAuditWriter {
   }
 
   async #openNextFile(): Promise<void> {
-    if (!this.#dirVerified) {
-      await ensureSecureDir(this.auditDir);
-      this.#dirVerified = true;
-    } else {
-      // Re-verify target dir was not swapped with a symlink before opening a rotated file.
-      const st = await lstat(this.auditDir).catch((err: unknown) => {
-        throw new AuditWriteError('audit directory is no longer accessible', err);
-      });
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new AuditWriteError('audit directory must not be a symlink');
-      }
-    }
+    await ensureSecureDir(this.auditDir);
 
     if (this.#handle !== undefined) {
       const prev = this.#handle;
@@ -516,12 +753,13 @@ class FileAuditWriterImpl implements FileAuditWriter {
     try {
       handle = await open(
         filePath,
-        constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | noFollowFlag(),
+        constants.O_CREAT | constants.O_EXCL | constants.O_APPEND | constants.O_WRONLY | noFollowFlag(),
         FILE_MODE,
       );
     } catch (error) {
-      if (getErrnoCode(error) === 'ELOOP') {
-        throw new AuditWriteError('audit log file must not be a symlink', error);
+      const code = getErrnoCode(error);
+      if (code === 'ELOOP' || code === 'EEXIST') {
+        throw new AuditWriteError('audit log file already exists or is a symlink', error);
       }
       throw new AuditWriteError('cannot open audit log file', error);
     }

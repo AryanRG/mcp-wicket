@@ -12,6 +12,7 @@ import {
   findHighEntropySpans,
   isDecodableJwt,
   KNOWN_FORMAT_DETECTORS,
+  resolveSpans,
   runPatternDetector,
   shannonEntropy,
 } from '../../../src/redaction/index.ts';
@@ -137,6 +138,107 @@ describe('known-format detectors', () => {
     expect(text).toBe('key=[REDACTED:anthropic-key]');
     expect(counts.get('anthropic-key')).toBe(1);
     expect(counts.get('openai-key')).toBeUndefined();
+  });
+
+  it('redacts full url-credential including @ inside password and long SQLAlchemy schemes', () => {
+    const basicUrl = `prefix ${fake.urlWithCreds()} suffix`;
+    const basicOut = scanKnownFormats(basicUrl);
+    expect(basicOut.text).toBe('prefix postgres://[REDACTED:url-credential]@db.internal:5432/prod suffix');
+    expect(basicOut.counts.get('url-credential')).toBe(1);
+
+    const pwWithAt = ['x', '@', 'RealSecret', 'Password'].join('');
+    const longSchemeUrl = [
+      'postgresql+psycopg2://',
+      'svc_admin',
+      ':',
+      pwWithAt,
+      '@db.prod.internal:5432/app?sslmode=require',
+    ].join('');
+    const longOut = scanKnownFormats(`dsn=${longSchemeUrl}`);
+    expect(longOut.text).toBe(
+      'dsn=postgresql+psycopg2://[REDACTED:url-credential]@db.prod.internal:5432/app?sslmode=require',
+    );
+    expect(longOut.text).not.toContain('RealSecret');
+    expect(longOut.text).not.toContain('Password');
+    expect(longOut.counts.get('url-credential')).toBe(1);
+
+    const asyncSchemeUrl = ['postgresql+asyncpg://', 'reader', ':', pwWithAt, '@db.local/main'].join('');
+    const asyncOut = scanKnownFormats(asyncSchemeUrl);
+    expect(asyncOut.text).toBe('postgresql+asyncpg://[REDACTED:url-credential]@db.local/main');
+
+    // Non-credential URLs with @ in path/query/fragment must not false-positive.
+    const benignUrls = ['https://example.com:8080/path?email=user@host.com', 'https://example.com:8080#section@top'];
+    for (const url of benignUrls) {
+      const res = scanKnownFormats(url);
+      expect(res.text).toBe(url);
+      expect(res.counts.size).toBe(0);
+    }
+  });
+
+  it('merges overlapping spans without leaking enclosing PEM keys, URL passwords, or partial known values', () => {
+    // 1. Known-value inside a PEM private key must not leak the rest of the PEM body.
+    const innerSecret = ['0Z3VS5JJ', 'cds3xfn/'].join('');
+    const pem = fake.pemKey();
+    expect(pem).toContain(innerSecret);
+    const pemRedactor = createRedactor({
+      configuredValues: [
+        { server: 's', setting: 'env', name: 'INNER_SECRET', variables: ['INNER_SECRET'], value: innerSecret },
+      ],
+    });
+    const pemRes = pemRedactor.text(`key:\n${pem}\ndone`);
+    expect(pemRes.value).toBe('key:\n[REDACTED:known-value]\ndone');
+    expect(pemRes.value).not.toContain('BEGIN');
+    expect(pemRes.value).not.toContain('MIIEowIBAAKCAQEA');
+    expect(pemRes.value).not.toContain('END');
+
+    // 2. AWS or GitHub token used as URL username must still redact the URL password.
+    const urlPass = ['TopSecret', 'Pass99'].join('');
+    const awsUrl = `postgres://${fake.awsAccessKey()}:${urlPass}@db.internal:5432/prod`;
+    const awsRes = scanKnownFormats(awsUrl);
+    expect(awsRes.text).toBe('postgres://[REDACTED:aws-access-key]@db.internal:5432/prod');
+    expect(awsRes.text).not.toContain(urlPass);
+
+    const ghUrl = `https://${fake.githubClassic()}:${urlPass}@git.internal/org/repo.git`;
+    const ghRes = scanKnownFormats(ghUrl);
+    expect(ghRes.text).toBe('https://[REDACTED:github-token]@git.internal/org/repo.git');
+    expect(ghRes.text).not.toContain(urlPass);
+
+    // 3. Partially overlapping known values merge completely so neither side leaks.
+    const leftVal = ['abcdefgh', '1234'].join('');
+    const rightVal = ['1234', 'ijklmnop'].join('');
+    const overlapRedactor = createRedactor({
+      configuredValues: [
+        { server: 's', setting: 'env', name: 'SECRET_A', variables: ['SECRET_A'], value: leftVal },
+        { server: 's', setting: 'env', name: 'SECRET_B', variables: ['SECRET_B'], value: rightVal },
+      ],
+    });
+    const overlapRes = overlapRedactor.text('prefix abcdefgh1234ijklmnop suffix');
+    expect(overlapRes.value).toBe('prefix [REDACTED:known-value] suffix');
+    expect(overlapRes.value).not.toContain('abcdefgh');
+    expect(overlapRes.value).not.toContain('ijklmnop');
+
+    // 4. Adjacent spans (candidate.start === current.end) stay separate.
+    const adjacent = resolveSpans([
+      { start: 0, end: 5, type: 'a', priority: 10 },
+      { start: 5, end: 10, type: 'b', priority: 10 },
+    ]);
+    expect(adjacent).toEqual([
+      { start: 0, end: 5, type: 'a', priority: 10 },
+      { start: 5, end: 10, type: 'b', priority: 10 },
+    ]);
+  });
+
+  it('resolves 50,000 spans in O(M log M) time without quadratic blowup', () => {
+    const spans: MatchSpan[] = [];
+    for (let i = 0; i < 50_000; i += 1) {
+      const start = i * 4;
+      spans.push({ start, end: start + 2, type: 'known-value', priority: 100 });
+    }
+    const t0 = performance.now();
+    const resolved = resolveSpans(spans);
+    const elapsedMs = performance.now() - t0;
+    expect(resolved).toHaveLength(50_000);
+    expect(elapsedMs).toBeLessThan(2000);
   });
 });
 

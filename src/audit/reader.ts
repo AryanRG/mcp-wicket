@@ -76,6 +76,13 @@ export interface AuditSummary {
   readonly redactions: readonly RedactionCount[];
 }
 
+/** Fixed chunk size used when streaming audit JSONL files from disk. */
+export const READ_CHUNK_BYTES = 64 * 1024;
+/** Maximum byte length of a single JSONL line before it is discarded and counted as malformed. */
+export const MAX_AUDIT_LINE_BYTES = 1024 * 1024;
+
+const NEWLINE_BYTE = 0x0a;
+
 function getErrnoCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string') {
     return error.code;
@@ -85,6 +92,93 @@ function getErrnoCode(error: unknown): string | undefined {
 
 function noFollowFlag(): number {
   return (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
+}
+
+function nonBlockFlag(): number {
+  return (constants as Partial<typeof constants>).O_NONBLOCK ?? 0;
+}
+
+interface ByteLineState {
+  pending: Buffer[];
+  pendingBytes: number;
+  discardingOversized: boolean;
+}
+
+function createByteLineState(): ByteLineState {
+  return { pending: [], pendingBytes: 0, discardingOversized: false };
+}
+
+function resetByteLineState(state: ByteLineState): void {
+  state.pending = [];
+  state.pendingBytes = 0;
+  state.discardingOversized = false;
+}
+
+function consumeChunkBytes(
+  state: ByteLineState,
+  chunk: Buffer,
+  maxLineBytes: number,
+  onLine: (line: string) => void,
+  onMalformed: () => void,
+): void {
+  let pos = 0;
+  while (pos < chunk.length) {
+    const nl = chunk.indexOf(NEWLINE_BYTE, pos);
+    if (nl === -1) {
+      const remLen = chunk.length - pos;
+      if (!state.discardingOversized) {
+        if (state.pendingBytes + remLen > maxLineBytes) {
+          state.pending = [];
+          state.pendingBytes = 0;
+          state.discardingOversized = true;
+        } else if (remLen > 0) {
+          state.pending.push(Buffer.from(chunk.subarray(pos)));
+          state.pendingBytes += remLen;
+        }
+      }
+      break;
+    }
+
+    const segLen = nl - pos;
+    if (state.discardingOversized) {
+      state.discardingOversized = false;
+      onMalformed();
+    } else if (state.pendingBytes + segLen > maxLineBytes) {
+      state.pending = [];
+      state.pendingBytes = 0;
+      onMalformed();
+    } else {
+      let lineBuf: Buffer;
+      if (state.pending.length === 0) {
+        lineBuf = chunk.subarray(pos, nl);
+      } else {
+        if (segLen > 0) {
+          state.pending.push(chunk.subarray(pos, nl));
+        }
+        lineBuf = Buffer.concat(state.pending, state.pendingBytes + segLen);
+        state.pending = [];
+        state.pendingBytes = 0;
+      }
+      onLine(lineBuf.toString('utf8'));
+    }
+    pos = nl + 1;
+  }
+}
+
+function flushByteLineState(state: ByteLineState, onLine: (line: string) => void, onMalformed: () => void): void {
+  if (state.discardingOversized) {
+    state.discardingOversized = false;
+    onMalformed();
+    return;
+  }
+  if (state.pendingBytes === 0) return;
+  const lineBuf =
+    state.pending.length === 1 && state.pending[0] !== undefined
+      ? state.pending[0]
+      : Buffer.concat(state.pending, state.pendingBytes);
+  state.pending = [];
+  state.pendingBytes = 0;
+  onLine(lineBuf.toString('utf8'));
 }
 
 /** Parses a `--since` argument as either a relative duration (`30s`, `5m`, `2h`, `7d`) or ISO timestamp. */
@@ -218,15 +312,30 @@ async function listAuditJsonlFiles(auditDir: string): Promise<string[]> {
   return files;
 }
 
-async function readRegularFileUtf8(filePath: string): Promise<string | undefined> {
+async function streamRegularFileLines(
+  filePath: string,
+  onLine: (line: string) => void,
+  onMalformed: () => void,
+): Promise<boolean> {
   let handle: FileHandle | undefined;
   try {
-    handle = await open(filePath, constants.O_RDONLY | noFollowFlag());
+    handle = await open(filePath, constants.O_RDONLY | noFollowFlag() | nonBlockFlag());
     const st = await handle.stat();
-    if (!st.isFile()) return undefined;
-    return await handle.readFile({ encoding: 'utf8' });
+    if (!st.isFile()) return false;
+
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    const lineState = createByteLineState();
+    let offset = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buf, 0, READ_CHUNK_BYTES, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      consumeChunkBytes(lineState, buf.subarray(0, bytesRead), MAX_AUDIT_LINE_BYTES, onLine, onMalformed);
+    }
+    flushByteLineState(lineState, onLine, onMalformed);
+    return true;
   } catch {
-    return undefined;
+    return false;
   } finally {
     if (handle !== undefined) await handle.close();
   }
@@ -234,7 +343,8 @@ async function readRegularFileUtf8(filePath: string): Promise<string | undefined
 
 /**
  * Reads and merges all audit receipts from `.jsonl` files in `auditDir`, ordered chronologically.
- * Skips symlinks and counts malformed lines without throwing.
+ * Streams files in fixed-size chunks, skips symlinks/non-regular files, and counts malformed or
+ * oversized lines without throwing.
  */
 export async function readAuditRecords(auditDir: string, options: AuditFilterOptions = {}): Promise<ReadAuditResult> {
   const filter = compileFilter(options);
@@ -243,23 +353,25 @@ export async function readAuditRecords(auditDir: string, options: AuditFilterOpt
   let malformedLines = 0;
   let filesRead = 0;
 
-  for (const filePath of files) {
-    const content = await readRegularFileUtf8(filePath);
-    if (content === undefined) continue;
-    filesRead += 1;
-    const lines = content.split('\n');
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (line === '') continue;
-      const record = parseAuditLine(line);
-      if (record === undefined) {
-        malformedLines += 1;
-        continue;
-      }
-      if (matchesFilter(record, filter)) {
-        matched.push(record);
-      }
+  const handleLine = (rawLine: string): void => {
+    const line = rawLine.trim();
+    if (line === '') return;
+    const record = parseAuditLine(line);
+    if (record === undefined) {
+      malformedLines += 1;
+      return;
     }
+    if (matchesFilter(record, filter)) {
+      matched.push(record);
+    }
+  };
+  const handleMalformed = (): void => {
+    malformedLines += 1;
+  };
+
+  for (const filePath of files) {
+    const ok = await streamRegularFileLines(filePath, handleLine, handleMalformed);
+    if (ok) filesRead += 1;
   }
 
   matched.sort(compareRecords);
@@ -284,7 +396,7 @@ export function summarizeAuditRecords(records: readonly AuditRecord[]): AuditSum
   let allowCount = 0;
   let confirmCount = 0;
   let denyCount = 0;
-  const byStatus: Record<string, number> = {};
+  const statusMap = new Map<string, number>();
   const redactionMap = new Map<string, number>();
 
   for (const record of records) {
@@ -299,7 +411,7 @@ export function summarizeAuditRecords(records: readonly AuditRecord[]): AuditSum
       outcomes += 1;
       const status = record['status'];
       if (typeof status === 'string') {
-        byStatus[status] = (byStatus[status] ?? 0) + 1;
+        statusMap.set(status, (statusMap.get(status) ?? 0) + 1);
       }
     } else if (record.event === 'confirm_state_rejected') {
       confirmStateRejected += 1;
@@ -319,6 +431,20 @@ export function summarizeAuditRecords(records: readonly AuditRecord[]): AuditSum
           redactionMap.set(entry['type'], (redactionMap.get(entry['type']) ?? 0) + entry['count']);
         }
       }
+    }
+  }
+
+  const byStatus: Record<string, number> = {};
+  for (const [status, count] of statusMap.entries()) {
+    if (status === '__proto__') {
+      Object.defineProperty(byStatus, status, {
+        value: count,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      byStatus[status] = count;
     }
   }
 
@@ -388,7 +514,7 @@ export interface TailAuditOptions extends AuditFilterOptions {
 
 interface FileCursor {
   offset: number;
-  remainder: string;
+  readonly lineState: ByteLineState;
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -408,6 +534,8 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 /**
  * Tails new audit receipts written across all process JSONL files in `auditDir` until `signal` aborts.
+ * Reads in fixed-size chunks and splits on raw newline bytes before UTF-8 decoding so multi-byte
+ * characters split across chunk or poll boundaries are never corrupted.
  */
 export async function tailAuditRecords(
   auditDir: string,
@@ -417,6 +545,7 @@ export async function tailAuditRecords(
   const filter = compileFilter(options);
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 200);
   const cursors = new Map<string, FileCursor>();
+  const readBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
 
   // Initialize offsets to current end-of-file unless `fromStart` is set.
   if (options.fromStart !== true) {
@@ -425,7 +554,7 @@ export async function tailAuditRecords(
       try {
         const st = await lstat(filePath);
         if (!st.isSymbolicLink() && st.isFile()) {
-          cursors.set(filePath, { offset: st.size, remainder: '' });
+          cursors.set(filePath, { offset: st.size, lineState: createByteLineState() });
         }
       } catch {
         continue;
@@ -434,41 +563,54 @@ export async function tailAuditRecords(
   }
 
   const readNewFromFile = async (filePath: string): Promise<AuditRecord[]> => {
-    const cursor = cursors.get(filePath) ?? { offset: 0, remainder: '' };
+    const cursor = cursors.get(filePath) ?? { offset: 0, lineState: createByteLineState() };
     let handle: FileHandle | undefined;
     try {
-      handle = await open(filePath, constants.O_RDONLY | noFollowFlag());
+      handle = await open(filePath, constants.O_RDONLY | noFollowFlag() | nonBlockFlag());
       const st = await handle.stat();
       if (!st.isFile()) return [];
       if (st.size < cursor.offset) {
         cursor.offset = 0;
-        cursor.remainder = '';
+        resetByteLineState(cursor.lineState);
       }
-      const bytesToRead = st.size - cursor.offset;
-      if (bytesToRead <= 0) {
+      let remaining = st.size - cursor.offset;
+      if (remaining <= 0) {
         cursors.set(filePath, cursor);
         return [];
       }
-      const buf = Buffer.alloc(bytesToRead);
-      const { bytesRead } = await handle.read(buf, 0, bytesToRead, cursor.offset);
-      cursor.offset += bytesRead;
-      const chunk = cursor.remainder + buf.subarray(0, bytesRead).toString('utf8');
-      const lines = chunk.split('\n');
-      cursor.remainder = lines.pop() ?? '';
-      cursors.set(filePath, cursor);
 
       const records: AuditRecord[] = [];
       let malformed = 0;
-      for (const rawLine of lines) {
+      const handleLine = (rawLine: string): void => {
         const trimmed = rawLine.trim();
-        if (trimmed === '') continue;
+        if (trimmed === '') return;
         const parsed = parseAuditLine(trimmed);
         if (parsed === undefined) {
           malformed += 1;
-          continue;
+          return;
         }
         if (matchesFilter(parsed, filter)) records.push(parsed);
+      };
+      const handleMalformed = (): void => {
+        malformed += 1;
+      };
+
+      while (remaining > 0 && !options.signal.aborted) {
+        const toRead = Math.min(READ_CHUNK_BYTES, remaining);
+        const { bytesRead } = await handle.read(readBuf, 0, toRead, cursor.offset);
+        if (bytesRead <= 0) break;
+        cursor.offset += bytesRead;
+        remaining -= bytesRead;
+        consumeChunkBytes(
+          cursor.lineState,
+          readBuf.subarray(0, bytesRead),
+          MAX_AUDIT_LINE_BYTES,
+          handleLine,
+          handleMalformed,
+        );
       }
+
+      cursors.set(filePath, cursor);
       if (malformed > 0 && options.onMalformed !== undefined) {
         options.onMalformed(malformed);
       }

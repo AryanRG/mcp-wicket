@@ -284,7 +284,7 @@ export const KNOWN_FORMAT_DETECTORS: readonly PatternDetector[] = Object.freeze(
     type: 'url-credential',
     priority: PRIORITY_URL_CREDENTIAL,
     regex: RE2JS.compile(
-      '[A-Za-z][A-Za-z0-9+.-]{1,15}://([^/\\s:@"\'<>`\\\\]*:[^/\\s@"\'<>`\\\\]+)@[^\\s/"\'<>`\\\\]+',
+      '[A-Za-z][A-Za-z0-9+.-]{1,31}://([^/\\s?:@"\'<>`\\\\#]*:[^/\\s?"\'<>`\\\\#]+)@[^\\s/@?"\'<>`\\\\#]+',
     ),
     group: 1,
     validate: isValidUrlCredential,
@@ -476,29 +476,61 @@ export function detectorsForTool(
 }
 
 /**
- * Resolves overlapping spans deterministically:
- * highest priority first, then earliest start, then longest span.
- * Returns accepted non-overlapping spans sorted by `start` ascending.
+ * Resolves overlapping spans in O(M log M) time using a sweep-line merge.
+ * Overlapping spans (`candidate.start < current.end`) are merged so enclosing or partially
+ * overlapping secrets never leak remaining bytes; adjacent spans (`candidate.start === current.end`)
+ * remain separate. Each merged span keeps the highest-priority `type`, tie-breaking by longest
+ * original span, earliest start, and lexicographical `type`.
  */
 export function resolveSpans(spans: readonly MatchSpan[]): MatchSpan[] {
   if (spans.length <= 1) return spans.slice();
   const ordered = spans.toSorted(
     (a, b) =>
-      b.priority - a.priority || a.start - b.start || b.end - a.end || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0),
+      a.start - b.start || b.end - a.end || b.priority - a.priority || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0),
   );
-  const accepted: MatchSpan[] = [];
-  for (const candidate of ordered) {
-    let overlaps = false;
-    for (const existing of accepted) {
-      if (candidate.start < existing.end && candidate.end > existing.start) {
-        overlaps = true;
-        break;
+  const first = ordered[0];
+  if (first === undefined) return [];
+
+  const merged: MatchSpan[] = [];
+  let curStart = first.start;
+  let curEnd = first.end;
+  let winPriority = first.priority;
+  let winLen = first.end - first.start;
+  let winStart = first.start;
+  let winType = first.type;
+
+  for (let i = 1; i < ordered.length; i += 1) {
+    const candidate = ordered[i];
+    if (candidate === undefined) continue;
+    if (candidate.start < curEnd) {
+      if (candidate.end > curEnd) curEnd = candidate.end;
+      const candLen = candidate.end - candidate.start;
+      const isBetter =
+        candidate.priority !== winPriority
+          ? candidate.priority > winPriority
+          : candLen !== winLen
+            ? candLen > winLen
+            : candidate.start !== winStart
+              ? candidate.start < winStart
+              : candidate.type < winType;
+      if (isBetter) {
+        winPriority = candidate.priority;
+        winLen = candLen;
+        winStart = candidate.start;
+        winType = candidate.type;
       }
+    } else {
+      merged.push({ start: curStart, end: curEnd, type: winType, priority: winPriority });
+      curStart = candidate.start;
+      curEnd = candidate.end;
+      winPriority = candidate.priority;
+      winLen = candidate.end - candidate.start;
+      winStart = candidate.start;
+      winType = candidate.type;
     }
-    if (!overlaps) accepted.push(candidate);
   }
-  accepted.sort((a, b) => a.start - b.start);
-  return accepted;
+  merged.push({ start: curStart, end: curEnd, type: winType, priority: winPriority });
+  return merged;
 }
 
 /** Applies resolved non-overlapping spans to `input` using `[REDACTED:<type>]` markers. */

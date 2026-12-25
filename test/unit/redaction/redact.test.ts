@@ -121,6 +121,54 @@ describe('Redactor surfaces (design 6.9)', () => {
     expect(resObj['uri']).toBe('file:///tmp/[REDACTED:known-value].bin');
   });
 
+  it('scrubs custom content data unless non-textual mimeType is present, and walks non-string image/audio data', () => {
+    const redactor = createRedactor({ configuredValues });
+
+    // Unknown content item with string data and no mimeType must be redacted.
+    const customNoMime = redactor.result(TOOL('srv.custom'), {
+      content: [{ type: 'custom', data: `leak=${known}` }],
+    });
+    expect(customNoMime.unscanned).toBe(false);
+    expect(customNoMime.value.content[0]?.['data']).toBe('leak=[REDACTED:known-value]');
+    expect(customNoMime.found).toEqual([{ type: 'known-value', count: 1 }]);
+
+    // Unknown content item with textual mimeType (text/*, json, +json, xml, +xml) must be redacted.
+    for (const mime of [
+      'text/plain; charset=utf-8',
+      'application/json',
+      'application/problem+json',
+      'application/xml',
+      'image/svg+xml',
+    ]) {
+      const customTextMime = redactor.result(TOOL('srv.custom'), {
+        content: [{ type: 'custom', mimeType: mime, data: `payload=${known}` }],
+      });
+      expect(customTextMime.unscanned, `mime=${mime}`).toBe(false);
+      expect(customTextMime.value.content[0]?.['data'], `mime=${mime}`).toBe('payload=[REDACTED:known-value]');
+    }
+
+    // Unknown content item with non-textual mimeType treats string data as unscanned binary.
+    const customBinary = redactor.result(TOOL('srv.custom'), {
+      content: [{ type: 'custom', mimeType: 'application/octet-stream', data: 'AAAA' }],
+    });
+    expect(customBinary.unscanned).toBe(true);
+    expect(customBinary.value.content[0]?.['data']).toBe('AAAA');
+    expect(customBinary.found).toEqual([]);
+
+    // Image or audio item with non-string structured data must be walked and redacted.
+    const smuggledImage = redactor.result(TOOL('srv.img'), {
+      content: [{ type: 'image', data: { nested: `secret=${known}` }, mimeType: 'image/png' }],
+    });
+    expect((smuggledImage.value.content[0]?.['data'] as JsonObject)['nested']).toBe('secret=[REDACTED:known-value]');
+    expect(smuggledImage.found).toEqual([{ type: 'known-value', count: 1 }]);
+
+    const smuggledAudio = redactor.result(TOOL('srv.audio'), {
+      content: [{ type: 'audio', data: [`audio=${known}`], mimeType: 'audio/wav' }],
+    });
+    expect(smuggledAudio.value.content[0]?.['data']).toEqual(['audio=[REDACTED:known-value]']);
+    expect(smuggledAudio.found).toEqual([{ type: 'known-value', count: 1 }]);
+  });
+
   it('leaves clean text and results byte-for-byte unchanged and produces 0 findings on NODE_ENV=production', () => {
     const redactor = createRedactor({ configuredValues });
     const cleanText = 'Deploying to production on localhost.\nSecond line\twith tab.';

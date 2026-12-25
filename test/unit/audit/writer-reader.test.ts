@@ -1,5 +1,5 @@
 /** Audit writer, HMAC digest, JSONL rotation, permissions, reader, filters, and tailing (design 4.8, 6.10). */
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -10,6 +10,7 @@ import {
   buildConfirmStateRejectedRecord,
   buildDecisionRecord,
   buildOutcomeRecord,
+  canonicalJsonForDigest,
   computeArgsDigest,
   CONFIRM_OUTCOME_CODES,
   createAuditWriter,
@@ -18,6 +19,7 @@ import {
   isDeniedRecord,
   loadOrCreateHmacKey,
   MAX_AUDIT_ARG_STRING_CHARS,
+  MAX_AUDIT_LINE_BYTES,
   normalizeConfigHashSegment,
   parseAuditLine,
   parseSince,
@@ -30,6 +32,7 @@ import {
   tailAuditRecords,
 } from '../../../src/audit/index.ts';
 import type { AuditRecord } from '../../../src/contracts/ports.ts';
+import type { Json } from '../../../src/contracts/types.ts';
 import { createRedactor } from '../../../src/redaction/index.ts';
 
 const tempDirs: string[] = [];
@@ -514,5 +517,122 @@ describe('audit reader, filtering, summaries, formatting, and tailing', () => {
     await writer.close();
     expect(seen.length).toBeGreaterThanOrEqual(2);
     expect(seen[0]?.receipt).toBe(idA);
+  });
+
+  it('skips undefined object properties and rejects cycles in canonicalJsonForDigest while allowing shared DAG nodes', () => {
+    const withUndef = { b: 2, a: undefined as unknown as Json, c: [1, undefined as unknown as Json] };
+    expect(canonicalJsonForDigest(withUndef)).toBe('{"b":2,"c":[1,null]}');
+
+    const shared = { x: 1, a: 2 };
+    expect(canonicalJsonForDigest([shared, shared])).toBe('[{"a":2,"x":1},{"a":2,"x":1}]');
+
+    const cyclic: Record<string, Json> = {};
+    cyclic['self'] = cyclic;
+    expect(() => canonicalJsonForDigest(cyclic)).toThrow(TypeError);
+  });
+
+  it('preserves multi-byte UTF-8 characters split across writes and chunk boundaries in tailAuditRecords', async () => {
+    const dir = await makeTempDir();
+    const auditDir = join(dir, 'audit');
+    await mkdir(auditDir, { mode: 0o700 });
+
+    const logFile = join(auditDir, 'utf8-split.jsonl');
+    await writeFile(logFile, '', 'utf8');
+
+    const emojiText = 'deploy \u{1f680} caf\u00e9 \u65e5\u672c\u8a9e';
+    const record = buildConfirmStateRejectedRecord({
+      receipt: '01JG0000000000000000000101',
+      ts: '2026-12-24T12:00:00.000Z',
+      tool: 'srv.op',
+      reason: emojiText,
+    });
+    const fullBytes = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
+    // Find the 4-byte UTF-8 sequence for U+1F680 (F0 9F 9A 80) and split right in the middle of it.
+    const rocketOffset = fullBytes.indexOf(Buffer.from([0xf0, 0x9f, 0x9a, 0x80]));
+    expect(rocketOffset).toBeGreaterThan(0);
+    const splitPoint = rocketOffset + 2;
+
+    const controller = new AbortController();
+    const seen: AuditRecord[] = [];
+    const tailPromise = tailAuditRecords(
+      auditDir,
+      (rec) => {
+        seen.push(rec);
+        controller.abort();
+      },
+      { signal: controller.signal, pollIntervalMs: 25, fromStart: true },
+    );
+
+    await appendFile(logFile, fullBytes.subarray(0, splitPoint));
+    // Wait long enough for at least one poll to read the partial UTF-8 bytes.
+    await new Promise((r) => setTimeout(r, 70));
+    await appendFile(logFile, fullBytes.subarray(splitPoint));
+
+    await tailPromise;
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.['reason']).toBe(emojiText);
+    expect(String(seen[0]?.['reason'])).not.toContain('\ufffd');
+  });
+
+  it('discards oversized single lines as malformed in readAuditRecords and tailAuditRecords while keeping valid lines', async () => {
+    const dir = await makeTempDir();
+    const auditDir = join(dir, 'audit');
+    await mkdir(auditDir, { mode: 0o700 });
+
+    const goodBefore = buildConfirmStateRejectedRecord({
+      receipt: '01JG0000000000000000000201',
+      ts: '2026-12-24T12:00:00.000Z',
+      reason: 'before',
+    });
+    const goodAfter = buildConfirmStateRejectedRecord({
+      receipt: '01JG0000000000000000000202',
+      ts: '2026-12-24T12:00:01.000Z',
+      reason: 'after',
+    });
+    const oversizedLine = `{"v":1,"event":"confirm_state_rejected","receipt":"big","ts":"2026-12-24T12:00:00.500Z","reason":"${'x'.repeat(MAX_AUDIT_LINE_BYTES + 128)}"}`;
+    const logFile = join(auditDir, 'oversized.jsonl');
+    await writeFile(logFile, `${JSON.stringify(goodBefore)}\n${oversizedLine}\n${JSON.stringify(goodAfter)}\n`, 'utf8');
+
+    const res = await readAuditRecords(auditDir);
+    expect(res.filesRead).toBe(1);
+    expect(res.malformedLines).toBe(1);
+    expect(res.records.map((r) => r.receipt)).toEqual([goodBefore.receipt, goodAfter.receipt]);
+
+    const controller = new AbortController();
+    const tailed: AuditRecord[] = [];
+    let tailMalformed = 0;
+    await tailAuditRecords(
+      auditDir,
+      (rec) => {
+        tailed.push(rec);
+        if (tailed.length >= 2) controller.abort();
+      },
+      {
+        signal: controller.signal,
+        pollIntervalMs: 25,
+        fromStart: true,
+        onMalformed: (count) => {
+          tailMalformed += count;
+        },
+      },
+    );
+    expect(tailMalformed).toBe(1);
+    expect(tailed.map((r) => r.receipt)).toEqual([goodBefore.receipt, goodAfter.receipt]);
+  });
+
+  it('handles prototype-colliding status names like toString and __proto__ safely in summarizeAuditRecords', () => {
+    const records: AuditRecord[] = [
+      { v: 1, event: 'outcome', receipt: 'r1', ts: '2026-12-24T10:00:00.000Z', status: 'toString' },
+      { v: 1, event: 'outcome', receipt: 'r2', ts: '2026-12-24T10:00:01.000Z', status: 'toString' },
+      { v: 1, event: 'outcome', receipt: 'r3', ts: '2026-12-24T10:00:02.000Z', status: '__proto__' },
+      { v: 1, event: 'outcome', receipt: 'r4', ts: '2026-12-24T10:00:03.000Z', status: 'ok' },
+    ];
+    const summary = summarizeAuditRecords(records);
+    expect(summary.outcomes).toBe(4);
+    expect(summary.byStatus['toString']).toBe(2);
+    expect(summary.byStatus['ok']).toBe(1);
+    expect(Object.hasOwn(summary.byStatus, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(summary.byStatus, '__proto__')?.value).toBe(1);
+    expect(Object.getPrototypeOf(summary.byStatus)).toBe(Object.prototype);
   });
 });

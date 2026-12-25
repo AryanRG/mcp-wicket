@@ -284,7 +284,12 @@ const RFC3986_EXTRA_ENCODE: Readonly<Record<string, string>> = {
  * case. Returns undefined if `part` has no characters that percent-encoding changes.
  */
 function buildPercentEncodedPattern(part: string): RE2JS | undefined {
-  const encoded = encodeURIComponent(part);
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(part);
+  } catch {
+    return undefined;
+  }
   const hasExtra = /[!'()*]/.test(encoded);
   if (encoded === part && !hasExtra) return undefined;
 

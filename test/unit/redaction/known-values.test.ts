@@ -280,6 +280,14 @@ describe('sub-part derivation and encoding variants', () => {
     expect(index.findSpans(`leak ${secret('argkey')}`)).toHaveLength(1);
     expect(index.findSpans('production application/json')).toHaveLength(0);
   });
+
+  it('does not throw URIError when a programmatic caller supplies an unpaired surrogate', () => {
+    const loneSurrogateSecret = ['sec', '\ud800', 'unpaired99'].join('-');
+    const index = buildKnownValuesIndex([
+      { server: 's', setting: 'env', name: 'MY_SECRET', variables: ['MY_SECRET'], value: loneSurrogateSecret },
+    ]);
+    expect(index.findSpans(`raw=${loneSurrogateSecret}`)).toHaveLength(1);
+  });
 });
 
 describe('integration with ConfigLoader', () => {
