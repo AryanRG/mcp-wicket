@@ -34,7 +34,8 @@ const DENIAL_CODES = new Set([
   'RESULT_BLOCKED',
 ]);
 
-const DENIED_CONFIRM_CODES = new Set(['client_declined', 'client_invalid', 'unavailable']);
+// An unavailable prompt can still lead to forwarding. Refusals carry deny or CONFIRM_UNAVAILABLE.
+const DENIED_CONFIRM_CODES = new Set(['client_declined', 'client_invalid']);
 
 const DURATION_UNITS_MS: Readonly<Record<string, number>> = {
   ms: 1,
@@ -227,7 +228,7 @@ export function parseAuditLine(line: string): AuditRecord | undefined {
   return obj as unknown as AuditRecord;
 }
 
-/** True if the record represents a denial or rejected/declined/unavailable approval (design 4.8). */
+/** True if the record represents a denial or rejected/declined approval (design 4.8). */
 export function isDeniedRecord(record: AuditRecord): boolean {
   if (record.event === 'confirm_state_rejected') return true;
   if (record['decision'] === 'deny') return true;
@@ -312,6 +313,10 @@ async function listAuditJsonlFiles(auditDir: string): Promise<string[]> {
   return files;
 }
 
+function latestRecords(records: readonly AuditRecord[], limit: number | undefined): readonly AuditRecord[] {
+  return limit !== undefined && limit >= 0 && records.length > limit ? records.slice(records.length - limit) : records;
+}
+
 async function streamRegularFileLines(
   filePath: string,
   onLine: (line: string) => void,
@@ -375,13 +380,9 @@ export async function readAuditRecords(auditDir: string, options: AuditFilterOpt
   }
 
   matched.sort(compareRecords);
-  const limited =
-    filter.limit !== undefined && filter.limit >= 0 && matched.length > filter.limit
-      ? matched.slice(matched.length - filter.limit)
-      : matched;
 
   return {
-    records: limited,
+    records: latestRecords(matched, filter.limit),
     malformedLines,
     filesRead,
   };
@@ -507,7 +508,7 @@ export function formatAuditRecord(record: AuditRecord): string {
 export interface TailAuditOptions extends AuditFilterOptions {
   readonly signal: AbortSignal;
   readonly pollIntervalMs?: number;
-  /** If true, start reading from the beginning of existing files instead of only new lines. */
+  /** Include existing records on the first poll. The limit applies only to that history. */
   readonly fromStart?: boolean;
   readonly onMalformed?: (count: number) => void;
 }
@@ -622,6 +623,8 @@ export async function tailAuditRecords(
     }
   };
 
+  // Keep one set of byte offsets and unfinished lines through history and subsequent polls.
+  let historyLimit = options.fromStart === true ? filter.limit : undefined;
   while (!options.signal.aborted) {
     const files = await listAuditJsonlFiles(auditDir);
     const batch: AuditRecord[] = [];
@@ -631,7 +634,9 @@ export async function tailAuditRecords(
       for (const rec of added) batch.push(rec);
     }
     batch.sort(compareRecords);
-    for (const rec of batch) {
+    const records = latestRecords(batch, historyLimit);
+    historyLimit = undefined;
+    for (const rec of records) {
       if (options.signal.aborted) break;
       onRecord(rec);
     }

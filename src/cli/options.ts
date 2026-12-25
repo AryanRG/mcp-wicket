@@ -55,7 +55,7 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
     name: 'init',
     summary: 'Generate wicket.yaml from an existing client config',
     options: [
-      CONFIG,
+      { flags: '--config <path>', description: 'alias for --output' },
       {
         flags: '--from <source>',
         description: 'client config to import',
@@ -63,7 +63,7 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
         conflicts: ['restore'],
       },
       { flags: '--input <path>', description: 'input file; required for json, overrides discovery otherwise' },
-      { flags: '--output <path>', description: 'output file', defaultValue: 'wicket.yaml' },
+      { flags: '--output <path>', description: 'output file (default: wicket.yaml)' },
       { flags: '--write', description: 'write wicket.yaml (otherwise a dry run)' },
       { flags: '--install', description: 'also update the client config; implies --write' },
       { flags: '--force', description: 'replace an existing wicket.yaml after a backup' },
@@ -76,7 +76,10 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
     summary: 'Pin upstream tool definitions in the lockfile',
     options: [
       CONFIG,
-      { flags: '--check', description: 'exit 1 on drift and write nothing' },
+      {
+        flags: '--check',
+        description: 'exit 1 on drift and leave the lockfile unchanged. Probes can refresh the local protocol cache',
+      },
       { flags: '--accept <target>', description: 'approve changes for server or server.tool', repeatable: true },
       { flags: '--yes', description: 'approve everything shown; required without a TTY' },
       JSON_OUTPUT,

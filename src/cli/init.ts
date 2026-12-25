@@ -18,6 +18,7 @@ import {
   ImportError,
   importFromSource,
   installIntoClientJson,
+  preflightClientJson,
   restoreBackupFile,
   safeWriteOutputFile,
   type ImportedServerEntry,
@@ -126,7 +127,7 @@ function formatCodexManualSteps(
   }
   if (requiredVars.length > 0) {
     lines.push('');
-    lines.push('3. Set these environment variables in your shell (or under [mcp_servers.wicket.env]):');
+    lines.push('3. Set these variables in the shell that starts Codex or under [mcp_servers.wicket.env]:');
     for (const name of requiredVars) {
       lines.push(`   - ${name}`);
     }
@@ -176,9 +177,13 @@ function formatClaudeStateManualSteps(
   return lines.join('\n');
 }
 
-function printVariableNames(io: CommandIo, varNames: readonly string[]): void {
+function printVariableNames(
+  io: CommandIo,
+  varNames: readonly string[],
+  heading = 'Environment variables to set before running mcp-wicket:',
+): void {
   if (varNames.length === 0) return;
-  io.stderr('Environment variables to set before running mcp-wicket:\n');
+  io.stderr(`${heading}\n`);
   for (const name of varNames) {
     io.stderr(`  ${name}\n`);
   }
@@ -201,11 +206,20 @@ export async function runInit(
   const fromOpt = options['from'];
   const restoreOpt = options['restore'];
   const inputOpt = options['input'];
-  const outputOpt = options['output'];
+  const outputOpt = options['output'] ?? options['config'];
   const writeOpt = options['write'] === true;
   const installOpt = options['install'] === true;
   const forceOpt = options['force'] === true;
   const surfaceOpt = options['surface'];
+
+  if (options['output'] !== undefined && options['config'] !== undefined) {
+    io.stderr('mcp-wicket init: --config cannot be combined with --output\n');
+    return 2;
+  }
+  if (outputOpt !== undefined && (typeof outputOpt !== 'string' || outputOpt === '')) {
+    io.stderr('mcp-wicket init: --config or --output requires a file path\n');
+    return 2;
+  }
 
   if (restoreOpt !== undefined) {
     if (typeof restoreOpt !== 'string' || restoreOpt === '') {
@@ -252,6 +266,9 @@ export async function runInit(
       home,
       ...(inputPath === undefined ? {} : { inputPath }),
     });
+    if (installOpt && imported.editableTarget !== undefined) {
+      preflightClientJson(imported.editableTarget);
+    }
   } catch (error) {
     if (error instanceof ImportError) {
       io.stderr(`mcp-wicket init: ${error.message}\n`);
@@ -319,7 +336,7 @@ export async function runInit(
 
   const finalYaml = `${renderedYaml}${buildCommentedRuleExamples(extracted.servers)}`;
 
-  const outputRaw = typeof outputOpt === 'string' && outputOpt !== '' ? outputOpt : 'wicket.yaml';
+  const outputRaw = outputOpt ?? 'wicket.yaml';
   const resolvedOutput = resolve(cwd, outputRaw);
   const shouldInstall = installOpt;
   const shouldWrite = shouldInstall || writeOpt;
@@ -327,7 +344,7 @@ export async function runInit(
   if (shouldWrite) {
     // Pre-flight checks before emitting notes or modifying any file.
     try {
-      if (shouldInstall && imported.editableTarget !== undefined && resolvedOutput === imported.editableTarget.path) {
+      if (imported.readPaths.includes(resolvedOutput)) {
         io.stderr(
           `mcp-wicket init: output path ${escapeControl(resolvedOutput)} cannot be the same as the client config file\n`,
         );
@@ -393,6 +410,7 @@ export async function runInit(
     return 0;
   }
 
+  const shellHeading = 'Export these variables in your shell for mcp-wicket lock and mcp-wicket budget:';
   if (imported.editableTarget !== undefined) {
     const targetPath = imported.editableTarget.path;
     const targetEnv: Record<string, string> = {};
@@ -426,7 +444,8 @@ export async function runInit(
     }
 
     const externalOnlyVars = extracted.requiredVars.filter((name) => !Object.hasOwn(targetEnv, name));
-    printVariableNames(io, externalOnlyVars);
+    printVariableNames(io, externalOnlyVars, 'Set these variables in the environment that starts your MCP client:');
+    printVariableNames(io, extracted.requiredVars, shellHeading);
 
     if (imported.otherScopeServers.length > 0) {
       io.stderr(
@@ -439,6 +458,7 @@ export async function runInit(
     return 0;
   }
 
+  printVariableNames(io, extracted.requiredVars, shellHeading);
   const manualPath = imported.manualTargetPath ?? imported.readPaths[0] ?? '';
   if (fromOpt === 'codex') {
     io.stderr(

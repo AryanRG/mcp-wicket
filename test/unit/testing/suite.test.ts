@@ -494,6 +494,11 @@ describe('strict YAML parsing and file hardening for tests.yaml', () => {
       'unknown key',
     ],
     ['invalid version', 'version: 2\ncases: []\n', 'version must be 1'],
+    [
+      'exposed tool name even when the case expects denial',
+      'version: 1\ncases:\n  - name: a\n    tool: github__get_issue\n    expect: { decision: deny }\n',
+      'bad.yaml:4:11: cases[0].tool: tool must be a valid canonical tool ID',
+    ],
     ['relative symlink key', 'version: 1\nsymlinks:\n  rel/path: /target\ncases: []\n', 'absolute path'],
     ['symlink key with ..', 'version: 1\nsymlinks:\n  /work/../etc: /target\ncases: []\n', 'absolute path'],
     [

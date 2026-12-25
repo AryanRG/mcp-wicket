@@ -271,7 +271,7 @@ Generated entries pin an exact version. Using an unpinned package to enforce pin
 ```text
 mcp-wicket init --from claude|cursor|codex|json
                 [--input <path>]        required for json; overrides discovery otherwise
-                [--output wicket.yaml]
+                [--output <path> | --config <path>]  default wicket.yaml
                 [--write]               write wicket.yaml
                 [--install]             also update the client config; implies --write
                 [--force]               replace an existing wicket.yaml, after backup
@@ -279,7 +279,7 @@ mcp-wicket init --from claude|cursor|codex|json
 mcp-wicket init --restore <backup-file>
 ```
 
-Without `--write`, `init` is a dry run. It prints the proposed file and changes nothing. It never starts or contacts a server.
+Without `--write` or `--install`, `init` is a dry run. It prints the proposed file and changes nothing. It never starts or contacts a server.
 
 **Sources**
 
@@ -296,14 +296,15 @@ Duplicate names follow the client's own precedence, and the output lists what wa
 
 1. Existing `${VAR}` references are preserved.
 2. Every literal `env` and header value becomes a `${NAME}` reference, because deciding which literals are harmless is unreliable.
-3. With `--install`, those values move into the `env` block of the client's wicket entry, which is the file that already held them.
-4. Without `--install`, `init` lists the variable names to set. It never prints values.
+3. When `--install` edits a client file, only values already in that file move into the `env` block of its wicket entry.
+4. `init` lists the variable names to set and never prints values. Standalone `lock` and `budget` commands need all these variables in the shell, including those in the client entry.
 5. Literals that look like credentials in `args` or URLs are replaced the same way and flagged.
 6. If two servers use the same variable name with different values, the names are prefixed with the server ID.
 
 **Installation**
 
-- `--install` edits only standalone JSON files: `.mcp.json` and Cursor's `mcp.json`.
+- `--install` edits standalone JSON files from Claude, Cursor and `--from json`. An existing `wicket` entry in the target stops installation before either file is written, even with `--force`.
+- Legacy SSE entries stay in the client. Wicket warns that calls to these servers remain outside its control.
 - For `~/.claude.json` and Codex TOML, it prints exact manual steps. The first is a live application state file, and the second may contain comments that a rewrite would lose.
 - Before editing, it creates a mode `0600` backup next to the original, checks that the file has not changed since it was read, writes a temporary file, and renames it into place. Backup and temporary files are opened with `O_CREAT | O_EXCL | O_NOFOLLOW`, and a target that is itself a symlink is refused, so an untrusted repository cannot redirect the write.
 - It removes imported servers from the edited file. Leaving them would let the client bypass wicket. It also warns about the same servers in other scopes.
@@ -333,7 +334,7 @@ The first note appears only when `direct` was generated. The third appears once 
 
 ```text
 mcp-wicket lock [--config wicket.yaml]
-                [--check]                       exit 1 on drift, write nothing
+                [--check]                       exit 1 on drift, leave the lockfile unchanged
                 [--accept <server|server.tool>]  approve specific changes; repeatable
                 [--yes]                         approve everything shown; required without a TTY
                 [--json]
@@ -343,7 +344,7 @@ This starts or contacts upstream servers, lists all pages of tools, and shows a 
 
 The first lock is trust on first use. The output says so and highlights hidden Unicode, very long descriptions, invalid names and every `x-mcp-header` annotation, because such an annotation copies an argument into an HTTP header.
 
-For each stdio server, `lock` also runs the protocol-era probe from section 5.2 in a separate short-lived child process.
+An approved first lock with no configured servers creates an empty lockfile. For each stdio server, `lock` runs the protocol-era probe from section 5.2 in a separate short-lived child process. Successful probes can refresh the local protocol-era cache even with `--check`.
 
 If an HTTP server answers `401` or an `insufficient_scope` challenge, `lock` prints the message in section 5.7 and exits 3. It does not write a partial entry for that server.
 
@@ -360,6 +361,7 @@ mcp-wicket test [--config wicket.yaml] --tool github.create_pull_request
 
 - It uses no network, starts no servers and calls no model.
 - It uses the same evaluator as `serve`.
+- Both suite cases and `--tool` require canonical IDs such as `github.get_issue`. An invalid suite ID is reported at its YAML location before evaluation.
 - Schemas come from the verified local catalog cache. If they are unavailable, the result says `schema: skipped`. `--require-schemas` turns that into a failure.
 - A single call prints a trace. It exits 0 when evaluation succeeds, whatever the decision.
 - `expect.rule` passes when that rule is one of the deciding rules (section 6.4). `expect.rules` compares the complete sorted list. Neither depends on the order of rules in the YAML file.
@@ -449,7 +451,7 @@ mcp-wicket audit [--config wicket.yaml] [--tail] [--denied]
                  [--tool <glob>] [--since <duration|ISO time>] [--limit 50] [--json]
 ```
 
-It merges receipts from all wicket processes for this config, ordered by time. `--tail` follows new receipts. `--denied` includes denials by rule, schema, lockfile and declined or unavailable approval. Terminal control characters are escaped in human-readable output. A malformed line is counted and skipped.
+It merges receipts from all wicket processes for this config, ordered by time. With `--tail`, `--limit` applies only to the initial history. The reader keeps partial lines until the next newline and reads new files from the beginning. `--denied` includes refusals due to rules, schema, lockfile or confirmation. An unavailable prompt counts only when the call was refused. Terminal control characters are escaped in human-readable output. A malformed line is counted and skipped.
 
 ### 4.9 `wicket.yaml`
 

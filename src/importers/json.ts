@@ -357,6 +357,11 @@ function readStringMap(
   return out;
 }
 
+function jsonServerType(entry: Record<string, unknown>): string | undefined {
+  const type = typeof entry['type'] === 'string' ? entry['type'] : entry['transport'];
+  return typeof type === 'string' ? type.toLowerCase() : undefined;
+}
+
 /** Parses one JSON server entry (used by Claude, Cursor, and generic JSON importers). */
 export function parseJsonServerEntry(
   rawName: string,
@@ -378,8 +383,13 @@ export function parseJsonServerEntry(
     return undefined;
   }
 
-  const rawType = typeof rawValue['type'] === 'string' ? rawValue['type'] : rawValue['transport'];
-  const typeStr = typeof rawType === 'string' ? rawType.toLowerCase() : undefined;
+  const typeStr = jsonServerType(rawValue);
+  if (typeStr === 'sse') {
+    warnings.push(
+      `${sourceLabel}: skipped server "${safeName}" with unsupported legacy SSE. It remains in the client outside wicket.`,
+    );
+    return undefined;
+  }
   const rawUrl = typeof rawValue['url'] === 'string' ? rawValue['url'] : rawValue['serverUrl'];
   const rawCommand = rawValue['command'];
 
@@ -387,7 +397,6 @@ export function parseJsonServerEntry(
     typeStr === 'http' ||
     typeStr === 'streamable-http' ||
     typeStr === 'streamablehttp' ||
-    typeStr === 'sse' ||
     (typeStr === undefined && typeof rawUrl === 'string' && typeof rawCommand !== 'string');
 
   if (isHttp) {
@@ -482,7 +491,8 @@ export function collectJsonServers(
     if (rawName === '__proto__' || rawName === 'constructor' || rawName === 'prototype') continue;
 
     const existing = state.winningByRawName.get(rawName);
-    if (existing !== undefined) {
+    // Shadowed names are removed on install. Send SSE entries through the skip warning instead.
+    if (existing !== undefined && !(isRecord(rawValue) && jsonServerType(rawValue) === 'sse')) {
       // Skip self-entries silently from shadow reporting.
       if (isRecord(rawValue) && isWicketSelfEntry(rawName, rawValue)) continue;
       state.shadowed.push({
