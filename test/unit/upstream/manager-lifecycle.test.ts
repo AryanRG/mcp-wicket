@@ -2,7 +2,7 @@
  * Lifecycle, error-mapping, auth-wall, circuit-breaker, pagination-limit, and
  * shutdown tests for UpstreamManager and UpstreamConnection (design 5.2, 5.7, 8.2).
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ import { EraCache } from '../../../src/upstream/era-cache.ts';
 import { UpstreamManager } from '../../../src/upstream/manager.ts';
 import { groupAlive } from '../../../src/upstream/stdio-transport.ts';
 import { FakeDefinitionHasher } from '../../fakes/integrity.ts';
+import { FakeRedactor } from '../../fakes/redaction.ts';
 import { FakeLogger } from '../../fakes/runtime.ts';
 import {
   catalogTool,
@@ -560,6 +561,368 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
       expect(snapshot.era).toBe('modern');
       expect(live.tools.map((t) => t.name)).toContain('echo');
       expect(cache.get(cfg, hasher.launch(cfg))?.verdict.kind).toBe('modern');
+    } finally {
+      await manager.closeAll(3_000);
+    }
+  });
+
+  it('closeAll racing with startEager/probeStdioEra aborts probe cleanly with zero leaked processes or cache writes', async () => {
+    const pidLog = join(workDir, 'eager-race-pids.jsonl');
+    const slowProbeScript = join(workDir, 'slow-probe-server.mjs');
+    writeFileSync(
+      slowProbeScript,
+      [
+        `import { appendFileSync } from 'node:fs';`,
+        `appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid }) + '\\n');`,
+        `process.stdin.resume();`,
+        `setInterval(() => {}, 1000);`,
+      ].join('\n'),
+    );
+
+    const cacheDir = join(workDir, 'eager-race-cache');
+    const cache = new EraCache({ stateDir: cacheDir });
+    const hasher = new FakeDefinitionHasher();
+    const cfg = stdioConfig('eager-race', 'exits-on-probe.ts', {
+      args: [slowProbeScript],
+      start: 'eager',
+    });
+
+    const manager = new UpstreamManager({
+      servers: new Map([['eager-race', cfg]]),
+      hasher,
+      eraCache: cache,
+      probeTimeoutMs: 5_000,
+      stdinGraceMs: 100,
+      termGraceMs: 100,
+    });
+
+    try {
+      manager.startEager();
+      await waitUntil(() => readRecordedJsonl<{ pid: number }>(pidLog).length >= 1, 4_000);
+
+      await manager.closeAll(3_000);
+
+      expect(manager.status('eager-race')?.state).toBe('closed');
+      expect(manager.connection('eager-race')?.pgid).toBeNull();
+      expect(cache.get(cfg, hasher.launch(cfg))).toBeUndefined();
+
+      const spawned = readRecordedJsonl<{ pid: number }>(pidLog);
+      expect(spawned.length).toBeGreaterThanOrEqual(1);
+      for (const entry of spawned) {
+        expect(pidAlive(entry.pid)).toBe(false);
+      }
+    } finally {
+      await manager.closeAll(2_000);
+    }
+  });
+
+  it('ensureReady({ forceProbe: true }) on a ready server cleanly reaps the prior stdio process group', async () => {
+    const childPidFile = join(workDir, 'force-probe-child.pid');
+    const grandchildPidFile = join(workDir, 'force-probe-grandchild.pid');
+    const manager = new UpstreamManager({
+      servers: new Map([
+        [
+          'stubborn-reprobe',
+          stdioConfig('stubborn-reprobe', 'stubborn.ts', {
+            env: { CHILD_PID_FILE: childPidFile, GRANDCHILD_PID_FILE: grandchildPidFile },
+          }),
+        ],
+      ]),
+      hasher: new FakeDefinitionHasher(),
+      probeTimeoutMs: 2_000,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+    });
+
+    try {
+      await manager.connect('stubborn-reprobe');
+      expect(manager.status('stubborn-reprobe')?.state).toBe('ready');
+      const priorPgid = manager.connection('stubborn-reprobe')?.pgid ?? null;
+      expect(priorPgid).not.toBeNull();
+      await waitUntil(() => {
+        try {
+          return readFileSync(grandchildPidFile, 'utf8').trim() !== '';
+        } catch {
+          return false;
+        }
+      });
+      const priorGrandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
+      expect(pidAlive(priorGrandchildPid)).toBe(true);
+
+      await manager.probeAndList('stubborn-reprobe');
+
+      expect(manager.status('stubborn-reprobe')?.state).toBe('ready');
+      const nextPgid = manager.connection('stubborn-reprobe')?.pgid ?? null;
+      expect(nextPgid).not.toBeNull();
+      expect(nextPgid).not.toBe(priorPgid);
+      if (priorPgid !== null) expect(groupAlive(priorPgid)).toBe(false);
+      expect(pidAlive(priorGrandchildPid)).toBe(false);
+    } finally {
+      await manager.closeAll(3_000);
+    }
+  });
+
+  it('does not leak raw probe error text into thrown WicketError.message and redacts logged detail', async () => {
+    const probeSecret = ['probe', 'secret', 'marker', '847291'].join('_');
+    const logger = new FakeLogger();
+    const redactor = new FakeRedactor([probeSecret]);
+    const manager = new UpstreamManager({
+      servers: new Map([
+        [
+          'bad-probe',
+          stdioConfig('bad-probe', 'basic-stdio.ts', {
+            command: `/nonexistent/${probeSecret}/missing-bin`,
+          }),
+        ],
+      ]),
+      hasher: new FakeDefinitionHasher(),
+      probeTimeoutMs: 1_000,
+      logger,
+      redactor,
+    });
+
+    try {
+      let caught: unknown;
+      try {
+        await manager.connect('bad-probe');
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(WicketError);
+      const err = caught as WicketError;
+      expect(err.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(err.message).toBe('Upstream "bad-probe" is unavailable.');
+      expect(err.message).not.toContain(probeSecret);
+      expect(err.message).not.toContain('ENOENT');
+
+      const warnLog = logger.lines.find((line) => line.message === 'upstream connection failed');
+      expect(warnLog).toBeDefined();
+      const detail = String(warnLog?.fields?.['detail'] ?? '');
+      expect(detail).not.toContain(probeSecret);
+      expect(detail).toContain('[REDACTED:known-value]');
+    } finally {
+      await manager.closeAll(2_000);
+    }
+  });
+
+  it('counts a crash with concurrent in-flight calls as a single failure, not N+1', async () => {
+    let nowMs = 1_700_000_000_000;
+    const manager = new UpstreamManager({
+      servers: new Map([
+        ['multi-crash', stdioConfig('multi-crash', 'crashing.ts', { env: { VARIANT: 'during-call' } })],
+      ]),
+      hasher: new FakeDefinitionHasher(),
+      probeTimeoutMs: 1_500,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+      baseBackoffMs: 1_000,
+      maxBackoffMs: 10_000,
+      failureWindowMs: 120_000,
+      circuitThreshold: 2,
+      circuitOpenMs: 60_000,
+      now: () => nowMs,
+      random: () => 0.5,
+    });
+
+    try {
+      const snap1 = await manager.connect('multi-crash');
+      const writeDef = snap1.tools.find((t) => t.name === 'write_item');
+      expect(writeDef).toBeDefined();
+      if (writeDef === undefined) return;
+      const tool = catalogTool('multi-crash', writeDef);
+
+      const results = await Promise.allSettled([
+        manager.call(
+          tool,
+          { value: 'a' },
+          {
+            pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: snap1.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+        manager.call(
+          tool,
+          { value: 'b' },
+          {
+            pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: snap1.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+        manager.call(
+          tool,
+          { value: 'c' },
+          {
+            pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: snap1.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+      ]);
+      for (const result of results) {
+        expect(result.status).toBe('rejected');
+        if (result.status === 'rejected') {
+          expect(result.reason).toMatchObject({ code: 'UPSTREAM_OUTCOME_UNKNOWN' });
+        }
+      }
+
+      // First crash with 3 concurrent calls must count as 1 failure (< threshold 2), staying in backoff.
+      // With baseBackoffMs=1000 and random=0.5, 1 failure produces a 750ms backoff (2+ would open the circuit).
+      await waitUntil(() => manager.status('multi-crash')?.state === 'backoff', 2_000);
+      expect(manager.status('multi-crash')?.state).toBe('backoff');
+      expect(manager.status('multi-crash')?.reason).toBe('error');
+
+      // Backoff is active at 749ms, proving 1 failure was recorded.
+      nowMs += 749;
+      await expect(manager.connect('multi-crash')).rejects.toThrow(/restart backoff/);
+
+      // Backoff expires at exactly 750ms, proving consecutiveFailures is 1 (not 2+).
+      nowMs += 1;
+      const snap2 = await manager.connect('multi-crash');
+      expect(snap2.generation).toBe(2);
+    } finally {
+      await manager.closeAll(3_000);
+    }
+  });
+
+  it('refresh bumps generation when tools change without onVerify and passes bumped generation to onVerify', async () => {
+    const managerNoVerify = new UpstreamManager({
+      servers: new Map([['mut-a', stdioConfig('mut-a', 'modern-listen.ts')]]),
+      hasher: new FakeDefinitionHasher(),
+      refreshMs: 60_000,
+      probeTimeoutMs: 2_000,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+    });
+
+    try {
+      const snap1 = await managerNoVerify.connect('mut-a');
+      expect(snap1.generation).toBe(1);
+
+      // Unchanged refresh keeps generation stable.
+      const unchanged = await managerNoVerify.refresh('mut-a');
+      expect(unchanged.generation).toBe(1);
+
+      // Trigger tool-list mutation on the server, then refresh without onVerify.
+      const notifyDef = snap1.tools.find((t) => t.name === 'notify_tools_changed');
+      expect(notifyDef).toBeDefined();
+      if (notifyDef === undefined) return;
+      const notifyTool = catalogTool('mut-a', notifyDef);
+      await managerNoVerify.call(
+        notifyTool,
+        {},
+        {
+          pin: { tool: notifyTool.id, definitionHash: notifyTool.definitionHash, generation: snap1.generation },
+          signal: new AbortController().signal,
+        },
+      );
+
+      const changed = await managerNoVerify.refresh('mut-a');
+      expect(changed.generation).toBe(2);
+      expect(changed.tools.map((t) => t.name)).toContain('added_tool');
+    } finally {
+      await managerNoVerify.closeAll(3_000);
+    }
+
+    // With onVerify: callback observes the already-bumped generation and does not double-increment.
+    const seenGenerations: number[] = [];
+    let forceVerifyChanged = false;
+    const managerWithVerify = new UpstreamManager({
+      servers: new Map([['mut-b', stdioConfig('mut-b', 'modern-listen.ts')]]),
+      hasher: new FakeDefinitionHasher(),
+      refreshMs: 60_000,
+      probeTimeoutMs: 2_000,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+      onVerify: (snapshot) => {
+        seenGenerations.push(snapshot.generation);
+        return forceVerifyChanged;
+      },
+    });
+
+    try {
+      const snap1 = await managerWithVerify.connect('mut-b');
+      expect(snap1.generation).toBe(1);
+      expect(seenGenerations).toEqual([1]);
+
+      const notifyDef = snap1.tools.find((t) => t.name === 'notify_tools_changed');
+      expect(notifyDef).toBeDefined();
+      if (notifyDef === undefined) return;
+      const notifyTool = catalogTool('mut-b', notifyDef);
+      await managerWithVerify.call(
+        notifyTool,
+        {},
+        {
+          pin: { tool: notifyTool.id, definitionHash: notifyTool.definitionHash, generation: snap1.generation },
+          signal: new AbortController().signal,
+        },
+      );
+
+      forceVerifyChanged = true;
+      const changed = await managerWithVerify.refresh('mut-b');
+      expect(seenGenerations).toEqual([1, 2]);
+      expect(changed.generation).toBe(2);
+
+      // When tool hashes are unchanged but onVerify still returns true, generation increments once.
+      const verifyOnlyBump = await managerWithVerify.refresh('mut-b');
+      expect(seenGenerations).toEqual([1, 2, 2]);
+      expect(verifyOnlyBump.generation).toBe(3);
+    } finally {
+      await managerWithVerify.closeAll(3_000);
+    }
+  });
+
+  it('rejects calls with non-positive pin generation, mismatched definitionHash, or quarantined tool before sending', async () => {
+    const recordFile = join(workDir, 'pin-reject-calls.jsonl');
+    const manager = new UpstreamManager({
+      servers: new Map([
+        ['basic-pin', stdioConfig('basic-pin', 'basic-stdio.ts', { env: { FIXTURE_RECORD: recordFile } })],
+      ]),
+      hasher: new FakeDefinitionHasher(),
+      probeTimeoutMs: 2_000,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+    });
+
+    try {
+      const snap = await manager.connect('basic-pin');
+      const echoDef = snap.tools.find((t) => t.name === 'echo');
+      expect(echoDef).toBeDefined();
+      if (echoDef === undefined) return;
+      const echoTool = catalogTool('basic-pin', echoDef, 'sha256:expected');
+
+      await expect(
+        manager.call(
+          echoTool,
+          { text: 'zero-gen' },
+          {
+            pin: { tool: echoTool.id, definitionHash: echoTool.definitionHash, generation: 0 },
+            signal: new AbortController().signal,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'TOOL_QUARANTINED' });
+
+      await expect(
+        manager.call(
+          echoTool,
+          { text: 'bad-hash' },
+          {
+            pin: { tool: echoTool.id, definitionHash: 'sha256:other', generation: snap.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'TOOL_QUARANTINED' });
+
+      await expect(
+        manager.call(
+          { ...echoTool, state: 'quarantined', quarantineReason: 'changed' },
+          { text: 'quarantined' },
+          {
+            pin: { tool: echoTool.id, definitionHash: echoTool.definitionHash, generation: snap.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'TOOL_QUARANTINED' });
+
+      expect(readRecordedJsonl(recordFile)).toHaveLength(0);
     } finally {
       await manager.closeAll(3_000);
     }

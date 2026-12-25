@@ -140,7 +140,12 @@ export class EraCache {
     hmac.update('http-credentials-v1\0');
     hmac.update(server.url);
     hmac.update('\0');
-    const sortedHeaderNames = Object.keys(server.headers).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const sortedHeaderNames = Object.keys(server.headers).sort((a, b) => {
+      const la = a.toLowerCase();
+      const lb = b.toLowerCase();
+      if (la !== lb) return la < lb ? -1 : 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
     for (const name of sortedHeaderNames) {
       hmac.update(name.toLowerCase());
       hmac.update(':');

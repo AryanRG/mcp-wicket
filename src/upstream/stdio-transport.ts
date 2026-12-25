@@ -165,6 +165,11 @@ export class WicketStdioTransport implements Transport {
     return this.closed;
   }
 
+  /** True once the child process has emitted exit, error, or close. */
+  get hasChildExited(): boolean {
+    return this.childExited;
+  }
+
   /** Count of non-JSON stdout lines dropped on this transport. */
   get droppedNonJsonLines(): number {
     return this.droppedCount;
@@ -324,13 +329,13 @@ export class WicketStdioTransport implements Transport {
       message = deserializeMessage(line);
     } catch {
       this.droppedCount += 1;
-      const previewSource = line.length > MAX_DEBUG_PREVIEW_CHARS ? line.slice(0, MAX_DEBUG_PREVIEW_CHARS) : line;
-      const redacted =
-        this.options.redactor !== undefined ? this.options.redactor.text(previewSource).value : previewSource;
+      const bounded = line.length > MAX_STDERR_LINE_BYTES ? line.slice(0, MAX_STDERR_LINE_BYTES) : line;
+      const redacted = this.options.redactor !== undefined ? this.options.redactor.text(bounded).value : bounded;
+      const preview = redacted.length > MAX_DEBUG_PREVIEW_CHARS ? redacted.slice(0, MAX_DEBUG_PREVIEW_CHARS) : redacted;
       this.options.logger?.log('debug', 'dropped non-JSON stdout line from upstream', {
         server: this.options.serverId,
         droppedCount: this.droppedCount,
-        preview: escapeControlChars(redacted),
+        preview: escapeControlChars(preview),
       });
       return;
     }

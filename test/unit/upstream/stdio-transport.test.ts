@@ -1,7 +1,7 @@
 /**
  * Unit tests for WicketStdioTransport (design 5.2, 5.7, 5.8).
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -240,5 +240,44 @@ describe('WicketStdioTransport', () => {
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(0);
     expect(result.stdout).toBe('');
+  });
+
+  it('redacts dropped non-JSON stdout lines before slicing debug previews to 256 chars', async () => {
+    const logger = new FakeLogger();
+    const boundarySecret = ['boundary', 'secret', 'token', '998877665544'].join('_');
+    const redactor = new FakeRedactor([boundarySecret]);
+    const scriptPath = join(workDir, 'boundary-banner.mjs');
+    writeFileSync(
+      scriptPath,
+      [
+        `const pad = 'A'.repeat(248);`,
+        `process.stdout.write(pad + ${JSON.stringify(boundarySecret)} + '\\n');`,
+        `process.stdin.resume();`,
+      ].join('\n'),
+    );
+
+    const transport = new WicketStdioTransport({
+      serverId: 'boundary',
+      command: process.execPath,
+      args: [scriptPath],
+      stdinGraceMs: 100,
+      termGraceMs: 100,
+      logger,
+      redactor,
+    });
+
+    await transport.start();
+    try {
+      await waitUntil(() => transport.droppedNonJsonLines >= 1, 2_000);
+      const droppedLog = logger.lines.find((line) => line.message.includes('dropped non-JSON'));
+      expect(droppedLog).toBeDefined();
+      const preview = String(droppedLog?.fields?.['preview'] ?? '');
+      expect(preview.length).toBeLessThanOrEqual(256);
+      expect(preview).not.toContain('boundary_');
+      expect(preview).not.toContain(boundarySecret);
+      expect(preview).toContain('[REDACT');
+    } finally {
+      await transport.close();
+    }
   });
 });

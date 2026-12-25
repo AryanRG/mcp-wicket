@@ -253,7 +253,7 @@ export async function probeStdioEra(
       // The child started and closed its pipes during the probe. The SDK
       // reports ERA_NEGOTIATION_FAILED on a custom transport; classify as
       // provisional legacy (design 5.2).
-      if (started && transport.isClosed) {
+      if (started && (transport.isClosed || transport.hasChildExited)) {
         return {
           outcome: { ok: true, verdict: { kind: 'legacy' }, reason: 'closed-during-probe' },
           pgid: transport.pid,

@@ -173,6 +173,15 @@ describe('EraCache', () => {
     const rawDisk = readFileSync(join(dir, 'era-cache.json'), 'utf8');
     expect(rawDisk).not.toContain(tokenA);
     expect(rawDisk).not.toContain('tok-alpha');
+
+    // Header key casing and insertion order do not alter the cache key.
+    const cfgCaseA = httpConfig('api', 'http://127.0.0.1:9999/mcp', {
+      headers: { Authorization: tokenA, 'x-api-key': 'k1' },
+    });
+    const cfgCaseB = httpConfig('api', 'http://127.0.0.1:9999/mcp', {
+      headers: { 'X-Api-Key': 'k1', authorization: tokenA },
+    });
+    expect(cache.cacheKey(cfgCaseA, launchHash)).toBe(cache.cacheKey(cfgCaseB, launchHash));
   });
 
   it('recovers cleanly from a corrupted era cache file on disk', () => {

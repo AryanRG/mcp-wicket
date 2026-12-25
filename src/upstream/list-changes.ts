@@ -156,7 +156,22 @@ export class ListChangeWatcher {
       });
     }
 
-    const closeReason = await sub.closed;
+    let closeReason: Awaited<typeof sub.closed>;
+    try {
+      closeReason = await sub.closed;
+    } catch (error) {
+      if (this.subscription === sub) {
+        this.subscription = undefined;
+      }
+      if (this.closed) return;
+      this.options.logger?.log('debug', 'upstream listen stream closed with error; refreshing and scheduling reopen', {
+        server: this.options.serverId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      this.emitChange('stream-remote-close');
+      this.scheduleReopen();
+      return;
+    }
     if (this.subscription === sub) {
       this.subscription = undefined;
     }

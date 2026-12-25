@@ -2,13 +2,20 @@
  * Unit tests for list-change handling across legacy, modern stdio, and modern
  * HTTP upstreams (design 5.9, 8.2).
  */
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, describe, expect, it } from 'vitest';
 
 import type { ListChangeReason } from '../../../src/upstream/list-changes.ts';
 import { UpstreamManager } from '../../../src/upstream/manager.ts';
 import { FakeDefinitionHasher } from '../../fakes/integrity.ts';
 import { FakeLogger } from '../../fakes/runtime.ts';
 import { catalogTool, httpConfig, startHttpFixture, stdioConfig, waitUntil } from './helpers.ts';
+
+const workDir = mkdtempSync(join(tmpdir(), 'wicket-list-changes-test-'));
+afterAll(() => rmSync(workDir, { recursive: true, force: true }));
 
 describe('upstream tool-list change handling (design 5.9)', () => {
   it('modern stdio with tools.listChanged receives notifications over subscriptions/listen', async () => {
@@ -172,6 +179,90 @@ describe('upstream tool-list change handling (design 5.9)', () => {
       const snap = await manager.connect('legacy');
       expect(snap.era).toBe('legacy');
       await waitUntil(() => events.some((e) => e.reason === 'poll'), 2_000);
+    } finally {
+      await manager.closeAll(3_000);
+    }
+  });
+
+  it('legacy stdio upstream handles unsolicited notifications/tools/list_changed', async () => {
+    const legacyScript = join(workDir, 'legacy-notify-server.mjs');
+    writeFileSync(
+      legacyScript,
+      [
+        `import { createInterface } from 'node:readline';`,
+        `let initialized = false;`,
+        `let mutated = false;`,
+        `function send(msg) { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n'); }`,
+        `function tools() {`,
+        `  const list = [`,
+        `    { name: 'trigger_change', description: 'Send list_changed.', inputSchema: { type: 'object', properties: {} } },`,
+        `  ];`,
+        `  if (mutated) list.push({ name: 'added_legacy_tool', description: 'Added.', inputSchema: { type: 'object', properties: {} } });`,
+        `  return list;`,
+        `}`,
+        `const rl = createInterface({ input: process.stdin });`,
+        `rl.on('line', (line) => {`,
+        `  const msg = JSON.parse(line);`,
+        `  const isReq = typeof msg.method === 'string' && msg.id !== undefined;`,
+        `  if (!initialized && msg.method !== 'initialize') { if (isReq) process.exit(1); return; }`,
+        `  if (!isReq) return;`,
+        `  if (msg.method === 'initialize') {`,
+        `    initialized = true;`,
+        `    send({ id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'legacy-notify', version: '1.0.0' } } });`,
+        `    return;`,
+        `  }`,
+        `  if (msg.method === 'tools/list') { send({ id: msg.id, result: { tools: tools() } }); return; }`,
+        `  if (msg.method === 'tools/call') {`,
+        `    mutated = true;`,
+        `    send({ id: msg.id, result: { content: [{ type: 'text', text: 'changed' }] } });`,
+        `    send({ method: 'notifications/tools/list_changed' });`,
+        `    return;`,
+        `  }`,
+        `  send({ id: msg.id, error: { code: -32601, message: 'Method not found' } });`,
+        `});`,
+        `rl.on('close', () => process.exit(0));`,
+      ].join('\n'),
+    );
+
+    const events: { serverId: string; reason: ListChangeReason }[] = [];
+    const manager = new UpstreamManager({
+      servers: new Map([
+        ['legacy-notify', stdioConfig('legacy-notify', 'exits-on-probe.ts', { args: [legacyScript] })],
+      ]),
+      hasher: new FakeDefinitionHasher(),
+      refreshMs: 60_000,
+      probeTimeoutMs: 2_000,
+      stdinGraceMs: 150,
+      termGraceMs: 150,
+    });
+    manager.onToolsChanged((serverId, reason) => {
+      events.push({ serverId, reason });
+    });
+
+    try {
+      const snap = await manager.connect('legacy-notify');
+      expect(snap.era).toBe('legacy');
+      expect(snap.tools.map((t) => t.name)).toEqual(['trigger_change']);
+
+      const triggerDef = snap.tools[0];
+      expect(triggerDef).toBeDefined();
+      if (triggerDef === undefined) return;
+      const tool = catalogTool('legacy-notify', triggerDef);
+      await manager.call(
+        tool,
+        {},
+        {
+          pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: snap.generation },
+          signal: new AbortController().signal,
+        },
+      );
+
+      await waitUntil(() => events.some((e) => e.reason === 'notification'), 4_000);
+      expect(events).toContainEqual({ serverId: 'legacy-notify', reason: 'notification' });
+
+      const refreshed = await manager.refresh('legacy-notify');
+      expect(refreshed.generation).toBe(snap.generation + 1);
+      expect(refreshed.tools.map((t) => t.name)).toContain('added_legacy_tool');
     } finally {
       await manager.closeAll(3_000);
     }

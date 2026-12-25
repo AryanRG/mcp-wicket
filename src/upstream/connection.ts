@@ -25,6 +25,7 @@ import {
   ProtocolError,
   SdkError,
   SdkErrorCode,
+  SdkHttpError,
   StreamableHTTPClientTransport,
   UnsupportedProtocolVersionError,
 } from '@modelcontextprotocol/client';
@@ -135,6 +136,9 @@ const DEFAULT_FAILURE_WINDOW_MS = 120_000;
 const DEFAULT_CIRCUIT_THRESHOLD = 5;
 const DEFAULT_CIRCUIT_OPEN_MS = 60_000;
 const UNSUPPORTED_PROTOCOL_VERSION_CODE = -32022;
+const MAX_REDACTION_INPUT_CHARS = 4_096;
+const MAX_DEBUG_PREVIEW_CHARS = 256;
+const MAX_FAILURE_DETAIL_CHARS = 512;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -184,6 +188,7 @@ function hasStaticAuthorizationHeader(config: ServerConfig): boolean {
 
 function isStaleModernPriorFailure(error: unknown): boolean {
   if (error instanceof UnsupportedProtocolVersionError) return true;
+  if (error instanceof SdkHttpError && error.status === 400) return true;
   if (error instanceof SdkError) {
     return error.code === SdkErrorCode.EraNegotiationFailed || error.code === SdkErrorCode.ConnectionClosed;
   }
@@ -243,6 +248,7 @@ export class UpstreamConnection {
   private readonly circuitThreshold: number;
   private readonly circuitOpenMs: number;
   private readonly refreshMs: number;
+  private readonly closeController = new AbortController();
 
   private _state: UpstreamState = 'idle';
   private _generation = 0;
@@ -356,10 +362,11 @@ export class UpstreamConnection {
 
   /**
    * Re-lists tools on a connected server and runs verification.
-   * Bumps generation if onVerify returns true (definitions changed).
+   * Bumps generation before onVerify when tool definitions changed, or after
+   * onVerify if it reports changes when definitions were otherwise unchanged.
    */
   async refresh(signal?: AbortSignal): Promise<UpstreamSnapshot> {
-    if (this._state === 'closing' || this._state === 'closed') {
+    if (this.isClosingOrClosed()) {
       throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
     }
     if (this.refreshPromise !== undefined) return this.refreshPromise;
@@ -371,12 +378,23 @@ export class UpstreamConnection {
     const era = this._era ?? 'legacy';
     const staleLegacyVerdict = this._staleLegacyVerdict;
     const capabilities = this._capabilities ?? extractCapabilities(client);
+    const combinedSignal = this.combineWithCloseSignal(signal);
 
     const run = (async (): Promise<UpstreamSnapshot> => {
+      if (this.isClosingOrClosed()) {
+        throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+      }
       this._state = 'verifying';
       try {
-        const listed = await this.fetchAllToolPages(client, signal);
+        const listed = await this.fetchAllToolPages(client, combinedSignal);
+        if (this.isClosingOrClosed()) {
+          throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+        }
         const instructions = client.getInstructions();
+        const definitionsChanged = this.toolDefinitionsChanged(this._lastSnapshot?.tools, listed.tools);
+        if (definitionsChanged) {
+          this._generation += 1;
+        }
         let snapshot: UpstreamSnapshot = {
           serverId: this.serverId,
           generation: this._generation,
@@ -388,7 +406,10 @@ export class UpstreamConnection {
           schemaLimitViolations: listed.schemaLimitViolations,
         };
         const changed = await this.options.onVerify?.(snapshot);
-        if (changed === true) {
+        if (this.isClosingOrClosed()) {
+          throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+        }
+        if (changed === true && !definitionsChanged) {
           this._generation += 1;
           snapshot = { ...snapshot, generation: this._generation };
         }
@@ -441,7 +462,13 @@ export class UpstreamConnection {
       await this.refreshPromise;
     }
 
-    if (opts.pin.tool !== tool.id || opts.pin.generation !== this._generation) {
+    if (
+      opts.pin.tool !== tool.id ||
+      opts.pin.generation <= 0 ||
+      opts.pin.generation !== this._generation ||
+      opts.pin.definitionHash !== tool.definitionHash ||
+      tool.state === 'quarantined'
+    ) {
       throw new WicketError('TOOL_QUARANTINED', `Verified pin for "${tool.id}" is no longer current.`);
     }
     if (opts.signal.aborted) {
@@ -512,7 +539,7 @@ export class UpstreamConnection {
         (this.transport instanceof WicketStdioTransport && this.transport.isClosed) ||
         (error instanceof SdkError && error.code === SdkErrorCode.ConnectionClosed);
       if (isTransportDead) {
-        void this.handlePostSendDisconnect();
+        void this.handlePostSendDisconnect(client);
       }
       throw new WicketError(
         'UPSTREAM_OUTCOME_UNKNOWN',
@@ -534,7 +561,11 @@ export class UpstreamConnection {
 
   private async doClose(): Promise<void> {
     this._state = 'closing';
+    this.closeController.abort();
     this.clearIdleTimer();
+    await this.teardownActiveTransport();
+    await this.connectPromise?.catch(() => undefined);
+    await this.refreshPromise?.catch(() => undefined);
     await this.teardownActiveTransport();
     this._state = 'closed';
   }
@@ -562,10 +593,21 @@ export class UpstreamConnection {
     readonly signal?: AbortSignal;
     readonly forceProbe?: boolean;
   }): Promise<UpstreamSnapshot> {
+    if (this.isClosingOrClosed()) {
+      throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+    }
     this._state = 'connecting';
     this._reason = undefined;
     this.observedAuthChallenge = undefined;
 
+    if (this.transport !== undefined || this.client !== undefined || this.watcher !== undefined) {
+      await this.teardownActiveTransport();
+      if (this.isClosingOrClosed()) {
+        throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+      }
+    }
+
+    const combinedSignal = this.combineWithCloseSignal(opts.signal);
     const launchHash = this.options.hasher.launch(this.options.config);
     const cached = opts.forceProbe === true ? undefined : this.options.eraCache?.get(this.options.config, launchHash);
 
@@ -576,17 +618,31 @@ export class UpstreamConnection {
     }
 
     try {
-      return await this.establishWithVerdict(launchHash, cached?.verdict, cached?.stale === true, opts.signal, false);
+      return await this.establishWithVerdict(
+        launchHash,
+        cached?.verdict,
+        cached?.stale === true,
+        combinedSignal,
+        false,
+      );
     } catch (error) {
       // Stale modern verdict rejected before any tool call was sent: probe once more (design 5.2).
-      if (cached?.verdict.kind === 'modern' && isStaleModernPriorFailure(error) && opts.signal?.aborted !== true) {
+      if (
+        !this.isClosingOrClosed() &&
+        cached?.verdict.kind === 'modern' &&
+        isStaleModernPriorFailure(error) &&
+        combinedSignal.aborted !== true
+      ) {
         this.options.logger?.log('info', 'cached modern verdict rejected; re-probing upstream once', {
           server: this.serverId,
         });
         this.options.eraCache?.delete(this.serverId);
         await this.teardownActiveTransport();
+        if (this.isClosingOrClosed()) {
+          throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+        }
         try {
-          return await this.establishWithVerdict(launchHash, undefined, false, opts.signal, true);
+          return await this.establishWithVerdict(launchHash, undefined, false, combinedSignal, true);
         } catch (retryError) {
           throw this.handleFailure(retryError);
         }
@@ -599,9 +655,10 @@ export class UpstreamConnection {
     launchHash: string,
     cachedVerdict: EraVerdict | undefined,
     staleLegacy: boolean,
-    signal: AbortSignal | undefined,
+    signal: AbortSignal,
     isRetryAfterStaleModern: boolean,
   ): Promise<UpstreamSnapshot> {
+    await this.abortIfClosing();
     const config = this.options.config;
     let verdict = cachedVerdict;
     let fromCache = cachedVerdict !== undefined;
@@ -617,15 +674,13 @@ export class UpstreamConnection {
           ...(this.options.killWaitMs !== undefined ? { killWaitMs: this.options.killWaitMs } : {}),
           ...(this.options.baseEnv !== undefined ? { baseEnv: this.options.baseEnv } : {}),
           ...(this.options.cwd !== undefined ? { cwd: this.options.cwd } : {}),
-          ...(signal !== undefined ? { signal } : {}),
+          signal,
           ...(this.options.logger !== undefined ? { logger: this.options.logger } : {}),
           ...(this.options.redactor !== undefined ? { redactor: this.options.redactor } : {}),
         });
+        await this.abortIfClosing();
         if (!probe.outcome.ok) {
-          throw new WicketError(
-            'UPSTREAM_UNAVAILABLE',
-            `Upstream "${this.serverId}" era probe failed: ${probe.outcome.error}`,
-          );
+          throw new Error(probe.outcome.error);
         }
         verdict = probe.outcome.verdict;
         fromCache = false;
@@ -655,8 +710,9 @@ export class UpstreamConnection {
       await client.connect(transport, {
         prior: verdict,
         timeout: config.connectTimeoutMs,
-        ...(signal !== undefined ? { signal } : {}),
+        signal,
       });
+      await this.abortIfClosing();
 
       return await this.finishVerification(
         client,
@@ -695,8 +751,9 @@ export class UpstreamConnection {
     await client.connect(transport as Transport, {
       ...(verdict !== undefined ? { prior: verdict } : {}),
       timeout: config.connectTimeoutMs,
-      ...(signal !== undefined ? { signal } : {}),
+      signal,
     });
+    await this.abortIfClosing();
 
     const discover = client.getDiscoverResult();
     const resolvedVerdict: EraVerdict = discover !== undefined ? { kind: 'modern', discover } : { kind: 'legacy' };
@@ -718,11 +775,13 @@ export class UpstreamConnection {
     verdict: EraVerdict,
     fromCache: boolean,
     staleLegacy: boolean,
-    signal: AbortSignal | undefined,
+    signal: AbortSignal,
     isRetryAfterStaleModern: boolean,
   ): Promise<UpstreamSnapshot> {
+    await this.abortIfClosing();
     this._state = 'verifying';
     const listed = await this.fetchAllToolPages(client, signal);
+    await this.abortIfClosing();
 
     // Cache era verdict only after real session connect and initial listing succeeded (design 5.2 step 6).
     if (!fromCache || isRetryAfterStaleModern) {
@@ -754,6 +813,7 @@ export class UpstreamConnection {
     };
 
     await this.options.onVerify?.(snapshot);
+    await this.abortIfClosing();
     this._lastSnapshot = snapshot;
 
     // Start list-change watching (notifications / listen stream / polling).
@@ -806,12 +866,14 @@ export class UpstreamConnection {
         typeof notification.params.data === 'string'
           ? notification.params.data
           : JSON.stringify(notification.params.data);
-      const bounded = rawData.length > 2_000 ? rawData.slice(0, 2_000) : rawData;
+      const bounded =
+        rawData.length > MAX_REDACTION_INPUT_CHARS ? rawData.slice(0, MAX_REDACTION_INPUT_CHARS) : rawData;
       const redacted = this.options.redactor !== undefined ? this.options.redactor.text(bounded).value : bounded;
+      const preview = redacted.length > MAX_DEBUG_PREVIEW_CHARS ? redacted.slice(0, MAX_DEBUG_PREVIEW_CHARS) : redacted;
       this.options.logger.log('debug', 'upstream log', {
         server: this.serverId,
         level: notification.params.level,
-        text: escapeControlChars(redacted),
+        text: escapeControlChars(preview),
       });
     });
 
@@ -830,13 +892,13 @@ export class UpstreamConnection {
   }
 
   private async handleUnexpectedDisconnect(): Promise<void> {
-    if (this._state === 'closing' || this._state === 'closed') return;
+    if (this.isClosingOrClosed()) return;
     this.recordFailureAndTransition();
     await this.teardownActiveTransport();
   }
 
-  private async handlePostSendDisconnect(): Promise<void> {
-    if (this._state === 'closing' || this._state === 'closed') return;
+  private async handlePostSendDisconnect(client: Client): Promise<void> {
+    if (this.client !== client || this.isClosingOrClosed()) return;
     this.recordFailureAndTransition();
     await this.teardownActiveTransport();
   }
@@ -918,9 +980,11 @@ export class UpstreamConnection {
       hasStaticAuthorizationHeader(this.options.config),
       challenge,
     );
-    this._state = 'failed';
-    this._reason = 'auth_required';
-    this._authMessage = message;
+    if (!this.isClosingOrClosed()) {
+      this._state = 'failed';
+      this._reason = 'auth_required';
+      this._authMessage = message;
+    }
     this.options.logger?.log('warn', 'upstream requires authentication', {
       server: this.serverId,
       status: challenge.status,
@@ -932,25 +996,68 @@ export class UpstreamConnection {
   }
 
   private handleFailure(error: unknown): WicketError {
+    if (this.isClosingOrClosed()) {
+      void this.teardownActiveTransport();
+      if (error instanceof WicketError) return error;
+      return new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+    }
+
     const authChallenge = classifyAuthError(error, this.observedAuthChallenge);
     if (authChallenge !== undefined) {
       const message = this.openAuthCircuit(authChallenge);
       return new WicketError('UPSTREAM_AUTH_REQUIRED', message);
     }
 
-    if (this._state !== 'closing' && this._state !== 'closed') {
-      this.recordFailureAndTransition();
-    }
+    this.recordFailureAndTransition();
     void this.teardownActiveTransport();
 
     if (error instanceof WicketError) return error;
     const rawDetail = error instanceof Error ? error.message : String(error);
-    const redacted = this.options.redactor !== undefined ? this.options.redactor.text(rawDetail).value : rawDetail;
+    const bounded =
+      rawDetail.length > MAX_REDACTION_INPUT_CHARS ? rawDetail.slice(0, MAX_REDACTION_INPUT_CHARS) : rawDetail;
+    const redacted = this.options.redactor !== undefined ? this.options.redactor.text(bounded).value : bounded;
     this.options.logger?.log('warn', 'upstream connection failed', {
       server: this.serverId,
-      detail: escapeControlChars(redacted.slice(0, 512)),
+      detail: escapeControlChars(redacted.slice(0, MAX_FAILURE_DETAIL_CHARS)),
     });
     return new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is unavailable.`);
+  }
+
+  private isClosingOrClosed(): boolean {
+    return this._state === 'closing' || this._state === 'closed';
+  }
+
+  private combineWithCloseSignal(signal?: AbortSignal): AbortSignal {
+    return signal !== undefined ? AbortSignal.any([this.closeController.signal, signal]) : this.closeController.signal;
+  }
+
+  private async abortIfClosing(): Promise<void> {
+    if (!this.isClosingOrClosed()) return;
+    await this.teardownActiveTransport();
+    throw new WicketError('UPSTREAM_UNAVAILABLE', `Upstream "${this.serverId}" is closed.`);
+  }
+
+  private toolDefinitionsChanged(
+    previous: readonly ToolDefinition[] | undefined,
+    next: readonly ToolDefinition[],
+  ): boolean {
+    if (previous === undefined || previous.length !== next.length) return true;
+    const prevHashes = new Map<string, string[]>();
+    for (const tool of previous) {
+      const hash = this.options.hasher.definition(tool);
+      const bucket = prevHashes.get(tool.name);
+      if (bucket !== undefined) bucket.push(hash);
+      else prevHashes.set(tool.name, [hash]);
+    }
+    for (const tool of next) {
+      const bucket = prevHashes.get(tool.name);
+      if (bucket === undefined || bucket.length === 0) return true;
+      const hash = this.options.hasher.definition(tool);
+      const idx = bucket.indexOf(hash);
+      if (idx === -1) return true;
+      bucket.splice(idx, 1);
+    }
+    return false;
   }
 
   private recordFailureAndTransition(): void {
