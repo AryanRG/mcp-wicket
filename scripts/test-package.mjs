@@ -2,12 +2,12 @@
 // Package test (design 8.2, "Package"). Builds, packs the tarball, installs
 // it into an empty temporary project with --ignore-scripts, and runs the
 // installed CLI. The MCP handshake check is added when `serve` exists (A4).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const STUBS = ['serve', 'lock', 'budget'];
+const STUBS = ['budget'];
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const failures = [];
@@ -44,11 +44,107 @@ function tempDir(prefix) {
   return dir;
 }
 
+function runServeHandshake(command, args, { cwd, env, timeoutMs = 15_000 }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdoutBuffer = '';
+    const stdoutLines = [];
+    const responses = new Map();
+    let allJsonRpc = true;
+    let sawInitializeResult = false;
+    let sawSearchMetaTool = false;
+    let sentToolsList = false;
+    let endedStdin = false;
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`installed serve handshake timed out after ${String(timeoutMs)}ms`));
+    }, timeoutMs);
+
+    const sendRpc = (msg) => {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+    };
+
+    const handleLine = (line) => {
+      stdoutLines.push(line);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        allJsonRpc = false;
+        return;
+      }
+      if (msg.jsonrpc !== '2.0') allJsonRpc = false;
+      if (typeof msg.id === 'number') {
+        responses.set(msg.id, msg);
+      }
+      if (msg.id === 1 && msg.result?.serverInfo?.name === 'mcp-wicket') {
+        sawInitializeResult = true;
+      }
+      if (msg.id === 2 && Array.isArray(msg.result?.tools)) {
+        sawSearchMetaTool = msg.result.tools.some((t) => t.name === 'wicket_search');
+      }
+
+      if (!sentToolsList && responses.has(1)) {
+        sentToolsList = true;
+        sendRpc({ method: 'notifications/initialized' });
+        sendRpc({ id: 2, method: 'tools/list', params: {} });
+      }
+      if (!endedStdin && responses.has(1) && responses.has(2)) {
+        endedStdin = true;
+        child.stdin.end();
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuffer += chunk.toString('utf8');
+      let nl = stdoutBuffer.indexOf('\n');
+      while (nl !== -1) {
+        const line = stdoutBuffer.slice(0, nl).trim();
+        stdoutBuffer = stdoutBuffer.slice(nl + 1);
+        if (line.length > 0) handleLine(line);
+        nl = stdoutBuffer.indexOf('\n');
+      }
+    });
+
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      const trailing = stdoutBuffer.trim();
+      if (trailing.length > 0) handleLine(trailing);
+      resolve({
+        status,
+        lines: stdoutLines.length,
+        allJsonRpc: allJsonRpc && stdoutLines.length >= 2,
+        sawInitializeResult,
+        sawSearchMetaTool,
+      });
+    });
+
+    sendRpc({
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: 'pkg-smoke', version: '0.0.0' },
+      },
+    });
+  });
+}
+
 try {
   process.stdout.write('test:package: building\n');
   mustRun('npm run build', npm, ['run', 'build']);
   if (!existsSync(pkg.bin['mcp-wicket'])) {
     throw new Error(`build did not produce ${pkg.bin['mcp-wicket']}`);
+  }
+  if (!existsSync('dist/sql-worker.js')) {
+    throw new Error('build did not produce dist/sql-worker.js');
   }
 
   const packDir = tempDir('wicket-pack-');
@@ -59,6 +155,7 @@ try {
   const tarball = join(packDir, tarballs[0]);
 
   const projectDir = tempDir('wicket-install-');
+  const stateDir = join(projectDir, 'state');
   writeFileSync(
     join(projectDir, 'package.json'),
     `${JSON.stringify({ name: 'wicket-package-test', version: '0.0.0', private: true }, null, 2)}\n`,
@@ -70,7 +167,16 @@ try {
 
   const bin = join(projectDir, 'node_modules', '.bin', process.platform === 'win32' ? 'mcp-wicket.cmd' : 'mcp-wicket');
   if (!existsSync(bin)) throw new Error('the installed package did not link the mcp-wicket bin');
-  const cli = (args) => run(bin, args, { cwd: projectDir, env: { ...process.env, NO_COLOR: '1' } });
+  const installedWorker = join(projectDir, 'node_modules', 'mcp-wicket', 'dist', 'sql-worker.js');
+  check('installed package includes dist/sql-worker.js', existsSync(installedWorker), 'missing dist/sql-worker.js');
+
+  const childEnv = { ...process.env, NO_COLOR: '1', HOME: projectDir, XDG_STATE_HOME: stateDir };
+  const cli = (args, extraOpts = {}) =>
+    run(bin, args, {
+      cwd: projectDir,
+      env: childEnv,
+      ...extraOpts,
+    });
 
   process.stdout.write('test:package: running the installed CLI\n');
   const version = cli(['--version']);
@@ -127,13 +233,60 @@ try {
   const smokeConfig = join(projectDir, 'smoke-wicket.yaml');
   writeFileSync(
     smokeConfig,
-    'version: 1\nservers:\n  demo:\n    transport: stdio\n    command: node\n    args: ["demo.js"]\nrules:\n  - id: demo-allow\n    effect: allow\n    tools: ["demo.ping"]\n',
+    [
+      'version: 1',
+      'servers:',
+      '  demo:',
+      '    transport: stdio',
+      '    command: node',
+      '    args: ["demo.js"]',
+      'rules:',
+      '  - id: demo-allow',
+      '    effect: allow',
+      '    tools: ["demo.ping", "demo.query"]',
+      '  - id: demo-sql-read-only',
+      '    effect: require',
+      '    tools: ["demo.query"]',
+      '    when:',
+      '      - path: sql',
+      '        sql: { dialect: postgres, mode: read_only }',
+      '',
+    ].join('\n'),
   );
   const testTrace = cli(['test', '--config', smokeConfig, '--tool', 'demo.ping', '--args', '{}', '--json']);
   check(
     'test --tool evaluates offline and emits JSON with schemaVersion',
     testTrace.status === 0 && testTrace.stdout.includes('"schemaVersion": 1') && testTrace.stdout.includes('"allow"'),
     `exit ${String(testTrace.status)}`,
+  );
+
+  const sqlAllow = cli([
+    'test',
+    '--config',
+    smokeConfig,
+    '--tool',
+    'demo.query',
+    '--args',
+    '{"sql":"SELECT 1"}',
+    '--json',
+  ]);
+  const sqlDeny = cli([
+    'test',
+    '--config',
+    smokeConfig,
+    '--tool',
+    'demo.query',
+    '--args',
+    '{"sql":"DELETE FROM users"}',
+    '--json',
+  ]);
+  check(
+    'bundled dist/sql-worker.js evaluates PostgreSQL AST rules in packed tarball',
+    sqlAllow.status === 0 &&
+      sqlAllow.stdout.includes('"decision": "allow"') &&
+      sqlDeny.status === 0 &&
+      sqlDeny.stdout.includes('"decision": "deny"'),
+    `allow=${String(sqlAllow.status)}, deny=${String(sqlDeny.status)}`,
   );
 
   const auditMissing = cli(['audit', '--config', 'missing-wicket.yaml']);
@@ -152,17 +305,50 @@ try {
     `exit ${String(auditEmpty.status)}`,
   );
 
-  const serve = cli(['serve']);
-  check('serve writes zero bytes to stdout', serve.stdout.length === 0, `${serve.stdout.length} bytes on stdout`);
+  const lockMissing = cli(['lock', '--config', 'missing-wicket.yaml']);
+  check(
+    'lock with missing config exits 2 and writes zero bytes to stdout',
+    lockMissing.status === 2 && lockMissing.stderr.includes('mcp-wicket lock:') && lockMissing.stdout.length === 0,
+    `exit ${String(lockMissing.status)}`,
+  );
+
+  const serveMissingConfig = cli(['serve', '--config', 'missing-wicket.yaml']);
+  check(
+    'serve with missing config exits 2 and writes zero bytes to stdout',
+    serveMissingConfig.status === 2 &&
+      serveMissingConfig.stderr.includes('mcp-wicket serve:') &&
+      serveMissingConfig.stdout.length === 0,
+    `exit ${String(serveMissingConfig.status)}`,
+  );
+
+  const serveMissingLock = cli(['serve', '--config', smokeConfig]);
+  check(
+    'serve with missing lockfile exits 4 and writes zero bytes to stdout',
+    serveMissingLock.status === 4 &&
+      serveMissingLock.stderr.includes('mcp-wicket lock') &&
+      serveMissingLock.stdout.length === 0,
+    `exit ${String(serveMissingLock.status)}`,
+  );
+
+  // Real stdio MCP handshake (initialize + tools/list) against the installed tarball (design 8.2).
+  // End stdin only after receiving JSON-RPC responses for id 1 and id 2 to avoid stdin-EOF races.
+  const serveLockfile = join(projectDir, 'wicket.lock.json');
+  writeFileSync(serveLockfile, `${JSON.stringify({ lockfileVersion: 1, servers: {} }, null, 2)}\n`);
+  const handshake = await runServeHandshake(bin, ['serve', '--config', smokeConfig], {
+    cwd: projectDir,
+    env: childEnv,
+    timeoutMs: 15_000,
+  });
+  check(
+    'installed serve completes stdio MCP handshake + tools/list with pure JSON-RPC on stdout',
+    handshake.status === 0 && handshake.allJsonRpc && handshake.sawInitializeResult && handshake.sawSearchMetaTool,
+    `exit ${String(handshake.status)}, lines=${String(handshake.lines)}, init=${String(handshake.sawInitializeResult)}, tools=${String(handshake.sawSearchMetaTool)}`,
+  );
 
   const unknownOption = cli(['lock', '--no-such-option']);
   check('an unknown option exits 2', unknownOption.status === 2, `exit ${String(unknownOption.status)}`);
   const unknownCommand = cli(['no-such-command']);
   check('an unknown command exits 2', unknownCommand.status === 2, `exit ${String(unknownCommand.status)}`);
-
-  process.stdout.write(
-    'test:package: note: the stdio MCP handshake check is deferred until serve is implemented (A4)\n',
-  );
 } catch (error) {
   failures.push(error instanceof Error ? error.message : String(error));
   process.stderr.write(`test:package: ${error instanceof Error ? error.message : String(error)}\n`);

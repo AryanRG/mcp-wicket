@@ -1,7 +1,10 @@
 import { defineConfig } from 'tsdown';
 
 export default defineConfig({
-  entry: ['src/bin.ts'],
+  entry: {
+    bin: 'src/bin.ts',
+    'sql-worker': 'src/adapters/sql-worker.ts',
+  },
   format: 'esm',
   platform: 'node',
   target: 'node22.12',

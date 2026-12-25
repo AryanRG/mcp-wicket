@@ -79,13 +79,27 @@ describe('command registry', () => {
   });
 });
 
-const STUB_NAMES: readonly CommandName[] = ['serve', 'lock', 'budget'];
+const STUB_NAMES: readonly CommandName[] = ['budget'];
 
 describe('main', () => {
   it.each(STUB_NAMES)('%s stub returns 70 and explains itself on stderr', async (name) => {
     const io = fakeCommandIo();
     expect(await main([name], io)).toBe(70);
     expect(io.err.join('')).toBe(`mcp-wicket ${name}: not implemented yet\n`);
+    expect(io.out).toEqual([]);
+  });
+
+  it('serve with a missing config returns 2 with a helpful error on stderr and zero stdout', async () => {
+    const io = fakeCommandIo();
+    expect(await main(['serve', '--config', 'nonexistent-wicket.yaml'], io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket serve:');
+    expect(io.out).toEqual([]);
+  });
+
+  it('lock with a missing config returns 2 with a helpful error on stderr and zero stdout', async () => {
+    const io = fakeCommandIo();
+    expect(await main(['lock', '--config', 'nonexistent-wicket.yaml'], io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket lock:');
     expect(io.out).toEqual([]);
   });
 
@@ -114,8 +128,15 @@ describe('main', () => {
 
   it('accepts valid options on a stub', async () => {
     const io = fakeCommandIo();
-    const argv = ['lock', '--config', 'x.yaml', '--accept', 'a', '--accept', 'b.c', '--yes', '--json'];
+    const argv = ['budget', '--config', 'x.yaml', '--calls', '5', '--by-tool', '--fail-over', '1000', '--json'];
     expect(await main(argv, io)).toBe(70);
+  });
+
+  it('accepts repeatable --accept options on lock', async () => {
+    const io = fakeCommandIo();
+    const argv = ['lock', '--config', 'nonexistent-wicket.yaml', '--accept', 'a', '--accept', 'b.c', '--yes', '--json'];
+    expect(await main(argv, io)).toBe(2);
+    expect(io.err.join('')).toContain('mcp-wicket lock:');
   });
 
   it('--version prints the version and returns 0', async () => {
