@@ -1,0 +1,87 @@
+/**
+ * End-to-end validation of committed examples/ and the README budget fixture.
+ * Ensures examples/basic/ stays valid with 100% rule coverage offline (no upstream
+ * secrets exported) and the README o200k_base budget figures stay reproducible.
+ */
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+const ROOT = resolve(import.meta.dirname, '..', '..');
+const BIN = resolve(ROOT, 'dist', 'bin.js');
+
+function runCli(args: readonly string[]) {
+  const env: Record<string, string | undefined> = { ...process.env, NO_COLOR: '1' };
+  delete env['GITHUB_TOKEN'];
+  delete env['WAREHOUSE_READONLY_URL'];
+  const result = spawnSync(process.execPath, [BIN, ...args], {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  if (result.error !== undefined) throw result.error;
+  return result;
+}
+
+describe('committed examples and README budget fixture', () => {
+  it('examples/basic passes offline with --require-coverage and 100% rule coverage', () => {
+    expect(existsSync(BIN), 'run npm run build before test:e2e').toBe(true);
+
+    const res = runCli([
+      'test',
+      '--config',
+      'examples/basic/wicket.yaml',
+      '--suite',
+      'examples/basic/wicket.test.yaml',
+      '--require-coverage',
+      '--json',
+    ]);
+
+    expect(res.status, res.stderr).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      schemaVersion: number;
+      ok: boolean;
+      summary: { total: number; passed: number; failed: number };
+      coverage: { totalRules: number; coveredRules: number; coveragePercent: number; uncoveredRules: string[] };
+    };
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.summary.failed).toBe(0);
+    expect(parsed.summary.total).toBeGreaterThanOrEqual(20);
+    expect(parsed.coverage.coveredRules).toBe(parsed.coverage.totalRules);
+    expect(parsed.coverage.coveragePercent).toBe(100);
+    expect(parsed.coverage.uncoveredRules).toEqual([]);
+  });
+
+  it('test/fixtures/budget-large-catalog.yaml reproduces the README o200k_base token budget table', () => {
+    expect(existsSync(BIN), 'run npm run build before test:e2e').toBe(true);
+
+    const res = runCli(['budget', '--config', 'test/fixtures/budget-large-catalog.yaml', '--calls', '3', '--json']);
+
+    expect(res.status, res.stderr).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      schemaVersion: number;
+      ok: boolean;
+      tokenizer: string;
+      totals: { tools: number; eagerTokens: number };
+      surfaces: {
+        eager: { atStart: number; afterCalls: number };
+        nativeDeferral: { atStart: number; afterCalls: number };
+        wicketSearch: { atStart: number; afterCalls: number };
+        wicketDirect: { atStart: number; afterCalls: number };
+      };
+    };
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.tokenizer).toBe('o200k_base');
+    expect(parsed.totals.tools).toBe(150);
+    expect(parsed.totals.eagerTokens).toBe(8513);
+    expect(parsed.surfaces.eager).toMatchObject({ atStart: 8513, afterCalls: 8513 });
+    expect(parsed.surfaces.nativeDeferral).toMatchObject({ atStart: 784, afterCalls: 947 });
+    expect(parsed.surfaces.wicketSearch).toMatchObject({ atStart: 439, afterCalls: 1599 });
+    expect(parsed.surfaces.wicketDirect).toMatchObject({ atStart: 8934, afterCalls: 8934 });
+  });
+});

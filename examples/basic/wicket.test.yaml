@@ -1,0 +1,121 @@
+version: 1
+
+symlinks:
+  /work/site/readme.txt: /work/site/.env
+  /work/site/out.txt: /tmp/outside/pwn
+
+cases:
+  - name: read-only GitHub issue lookup is allowed
+    tool: github.get_issue
+    args: { owner: acme, repo: web, issue_number: 42 }
+    expect: { decision: allow, rule: github-reads }
+
+  - name: draft PR in an approved repository is allowed
+    tool: github.create_pull_request
+    args: { owner: acme, repo: web, title: Fix typo, head: fix, base: main, draft: true }
+    expect: { decision: allow, rule: github-draft-prs }
+
+  - name: PR without draft flag is denied by require
+    tool: github.create_pull_request
+    args: { owner: acme, repo: web, title: Fix typo, head: fix, base: main }
+    expect: { decision: deny, rule: github-prs-must-be-draft }
+
+  - name: ready PR is denied by require
+    tool: github.create_pull_request
+    args: { owner: acme, repo: web, title: Fix typo, head: fix, base: main, draft: false }
+    expect: { decision: deny, rule: github-prs-must-be-draft }
+
+  - name: draft PR in another organization falls through to confirm default
+    tool: github.create_pull_request
+    args: { owner: other, repo: web, title: Fix typo, head: fix, base: main, draft: true }
+    expect: { decision: confirm, rule: default }
+
+  - name: merging a PR requires confirmation every time
+    tool: github.merge_pull_request
+    args: { owner: acme, repo: web, pull_number: 42 }
+    expect: { decision: confirm, rule: github-merges-need-approval }
+
+  - name: deleting a GitHub resource is denied
+    tool: github.delete_file
+    args: { owner: acme, repo: web, path: README.md }
+    expect: { decision: deny, rule: github-no-delete }
+
+  - name: single read-only SQL query is allowed
+    tool: warehouse.query
+    args: { sql: "SELECT count(*) FROM orders" }
+    expect: { decision: allow, rule: warehouse-queries }
+
+  - name: multi-statement SQL injection is denied
+    tool: warehouse.query
+    args: { sql: "SELECT 1; DROP TABLE users" }
+    expect: { decision: deny, rule: warehouse-read-only }
+
+  - name: write hidden inside a CTE is denied
+    tool: warehouse.query
+    args: { sql: "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d" }
+    expect: { decision: deny, rule: warehouse-read-only }
+
+  - name: NUL byte cannot hide a second statement
+    tool: warehouse.query
+    args: { sql: "SELECT 1\0; DROP TABLE users" }
+    expect: { decision: deny, rule: warehouse-read-only }
+
+  - name: pg_catalog.pg_sleep is denied even with schema prefix
+    tool: warehouse.query
+    args: { sql: "SELECT pg_catalog.pg_sleep(60)" }
+    expect: { decision: deny, rule: warehouse-read-only }
+
+  - name: reading a normal file inside the site root is allowed
+    tool: files.read_file
+    args: { path: /work/site/index.html }
+    expect: { decision: allow, rule: file-access }
+
+  - name: path traversal with dot-dot is denied
+    tool: files.read_file
+    args: { path: /work/site/../.ssh/id_rsa }
+    expect: { decision: deny, rules: [files-stay-in-site, no-env-files] }
+
+  - name: direct read of .env.local is denied
+    tool: files.read_file
+    args: { path: /work/site/.env.local }
+    expect: { decision: deny, rules: [no-env-files] }
+
+  - name: symlink pointing to .env is denied
+    tool: files.read_file
+    args: { path: /work/site/readme.txt }
+    expect: { decision: deny, rules: [no-env-files] }
+
+  - name: dangling symlink pointing outside the root is denied
+    tool: files.read_file
+    args: { path: /work/site/out.txt }
+    expect: { decision: deny, rules: [files-stay-in-site, no-env-files] }
+
+  - name: writing a normal file inside the site falls through to confirm default
+    tool: files.write_file
+    args: { path: /work/site/index.html, content: "hello" }
+    expect: { decision: confirm, rule: default }
+
+  - name: file tool without a path argument is denied by server-wide require
+    tool: files.move_file
+    args: { source: /work/site/a.txt, destination: /work/site/b.txt }
+    expect: { decision: deny, rules: [no-env-files] }
+
+  - name: HTTPS fetch to an approved documentation subdomain is allowed
+    tool: browser.fetch
+    args: { url: "https://api.docs.example.com/guide" }
+    expect: { decision: allow, rule: docs-fetch-allow }
+
+  - name: plain HTTP fetch is denied by url require rule
+    tool: browser.fetch
+    args: { url: "http://docs.example.com/guide" }
+    expect: { decision: deny, rule: docs-fetch-https-only }
+
+  - name: metadata IP over HTTP is denied by explicit deny rule
+    tool: browser.fetch
+    args: { url: "http://169.254.169.254/latest/meta-data/" }
+    expect: { decision: deny, rule: block-metadata-address }
+
+  - name: IPv4-mapped IPv6 metadata address is denied as unclear
+    tool: browser.fetch
+    args: { url: "http://[::ffff:169.254.169.254]/latest/meta-data/" }
+    expect: { decision: deny, rule: block-metadata-address }

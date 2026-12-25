@@ -15,6 +15,7 @@
   },
   "files": [
     "dist",
+    "schema/wicket.schema.json",
     "LICENSE",
     "README.md",
     "CHANGELOG.md",
