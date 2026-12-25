@@ -245,4 +245,120 @@ describe('composeServeRuntime', () => {
       await runtime.close();
     }
   });
+
+  it('prevents allow_once nonce replay for sub-second confirm.timeout while signed requestState is still valid (F-03)', async () => {
+    const dir = makeTempDir('wicket-compose-nonce-ttl-');
+    const stateDir = join(dir, 'state');
+    const configPath = join(dir, 'wicket.yaml');
+    writeFileSync(
+      configPath,
+      [
+        'version: 1',
+        'confirm:',
+        '  timeout: 100ms',
+        'servers:',
+        '  demo:',
+        '    transport: stdio',
+        '    command: node',
+        '    args: ["demo.js"]',
+        'rules:',
+        '  - id: confirm-echo',
+        '    effect: confirm',
+        '    tools: ["demo.echo"]',
+        '    remember: none',
+        '',
+      ].join('\n'),
+    );
+
+    const io = fakeCommandIo();
+    const loaded = await createConfigLoader().load(configPath, io.env);
+    expect(loaded.config.confirm.timeoutMs).toBe(100);
+
+    const hasher = createDefinitionHasher();
+    const echoDef = {
+      name: 'echo',
+      description: 'Echo text.',
+      inputSchema: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+    };
+    const demoServer = loaded.config.servers.get('demo');
+    if (demoServer === undefined) throw new Error('missing demo server');
+    const pinnedServer = buildPinnedServer({ config: demoServer, tools: [echoDef] }, hasher);
+    const pinStore = createPinStore(new Map([['demo', pinnedServer]]));
+
+    const cacheDir = join(stateDir, 'definitions');
+    new DefinitionCache({ cacheDir, hasher }).put(echoDef);
+
+    const runtime = composeServeRuntime({
+      loaded,
+      pinStore,
+      io,
+      paths: { cwd: dir, stateDir },
+    });
+
+    try {
+      // Simulate live verified upstream by stubbing ensureVerified and upstream.call on the composed runtime.
+      let upstreamCallCount = 0;
+      const catalog = runtime.catalog;
+      const defHash = hasher.definition(echoDef);
+      catalog.ensureVerified = async (toolId) => ({
+        tool: toolId,
+        definitionHash: defHash,
+        generation: 1,
+      });
+      runtime.upstreamManager.call = async () => {
+        upstreamCallCount += 1;
+        return { content: [{ type: 'text', text: 'ok' }] };
+      };
+
+      const fakeServerCtx = { mcpReq: { method: 'tools/call' } } as Parameters<typeof runtime.proxyDeps.signer.mint>[1];
+
+      // Round 1: initial call yields needs_confirmation prompt.
+      const round1 = await runtime.pipeline.execute({
+        target: { kind: 'canonical', id: 'demo.echo' },
+        args: { text: 'hello' },
+        connection: { transport: 'stdio', canConfirm: true },
+        signal: new AbortController().signal,
+      });
+      expect(round1.kind).toBe('needs_confirmation');
+      if (round1.kind !== 'needs_confirmation') throw new Error('expected needs_confirmation');
+
+      const signedToken = await runtime.proxyDeps.signer.mint(round1.prompt.state, fakeServerCtx);
+
+      // Round 2: legitimate allow_once succeeds and consumes the nonce.
+      const verified1 = await runtime.proxyDeps.signer.verify(signedToken, fakeServerCtx);
+      const round2 = await runtime.pipeline.execute({
+        target: { kind: 'canonical', id: 'demo.echo' },
+        args: { text: 'hello' },
+        connection: { transport: 'stdio', canConfirm: true },
+        confirmation: { state: verified1, answer: 'allow_once' },
+        signal: new AbortController().signal,
+      });
+      expect(round2.kind).toBe('result');
+      expect(upstreamCallCount).toBe(1);
+
+      // Wait >100ms (confirm.timeoutMs) while staying well inside the 1-second signed requestState TTL.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      // The signed token is still valid at the SDK codec layer, so NonceStore MUST still block replay.
+      const verified2 = await runtime.proxyDeps.signer.verify(signedToken, fakeServerCtx);
+      const replay = await runtime.pipeline.execute({
+        target: { kind: 'canonical', id: 'demo.echo' },
+        args: { text: 'hello' },
+        connection: { transport: 'stdio', canConfirm: true },
+        confirmation: { state: verified2, answer: 'allow_once' },
+        signal: new AbortController().signal,
+      });
+      expect(replay.kind).toBe('refused');
+      if (replay.kind === 'refused') {
+        expect(replay.code).toBe('CONFIRM_DECLINED');
+      }
+      expect(upstreamCallCount).toBe(1);
+    } finally {
+      await runtime.close();
+    }
+  });
 });

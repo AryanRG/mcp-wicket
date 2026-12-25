@@ -225,15 +225,18 @@ function toUpstreamResult(raw: Record<string, unknown>): UpstreamResult {
   };
 }
 
-function toSdkToolDefinition(tool: ToolDefinition, includeOutputSchema: boolean): Tool {
+const REJECTING_SDK_JSON_SCHEMA_VALIDATOR: jsonSchemaValidator = {
+  getValidator() {
+    throw new Error('SDK outputSchema validation is disabled; CallPipeline validates outputSchema after redaction.');
+  },
+};
+
+function toSdkToolDefinition(tool: ToolDefinition): Tool {
   return {
     name: tool.name,
     ...(tool.title !== undefined ? { title: tool.title } : {}),
     ...(tool.description !== undefined ? { description: tool.description } : {}),
     inputSchema: tool.inputSchema as Tool['inputSchema'],
-    ...(includeOutputSchema && tool.outputSchema !== undefined
-      ? { outputSchema: tool.outputSchema as NonNullable<Tool['outputSchema']> }
-      : {}),
     ...(tool.annotations !== undefined ? { annotations: tool.annotations as NonNullable<Tool['annotations']> } : {}),
   };
 }
@@ -486,10 +489,10 @@ export class UpstreamConnection {
 
     const client = this.client;
     const upstreamName = tool.definition?.name ?? tool.id.slice(this.serverId.length + 1);
-    const toolDefinition =
+    const toolDefinition: Tool =
       tool.definition !== undefined
-        ? toSdkToolDefinition(tool.definition, this.options.jsonSchemaValidator !== undefined)
-        : undefined;
+        ? toSdkToolDefinition(tool.definition)
+        : { name: upstreamName, inputSchema: { type: 'object' } };
 
     this.clearIdleTimer();
     this.inFlightCalls += 1;
@@ -499,7 +502,7 @@ export class UpstreamConnection {
         {
           timeout: this.options.config.callTimeoutMs,
           signal: opts.signal,
-          ...(toolDefinition !== undefined ? { toolDefinition } : {}),
+          toolDefinition,
           ...(opts.onProgress !== undefined
             ? {
                 onprogress: (p) => {
@@ -732,9 +735,12 @@ export class UpstreamConnection {
         redirect: 'error',
       },
       onInsufficientScope: 'throw',
-      fetch: createAuthObservingFetch((info) => {
-        this.observedAuthChallenge = info;
-      }),
+      fetch: createAuthObservingFetch(
+        (info) => {
+          this.observedAuthChallenge = info;
+        },
+        { maxMessageBytes: this.options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES },
+      ),
     });
 
     const client = this.createClient(
@@ -853,9 +859,7 @@ export class UpstreamConnection {
         capabilities: {},
         logger: createSdkLogger(this.serverId, this.options.logger, this.options.redactor),
         versionNegotiation,
-        ...(this.options.jsonSchemaValidator !== undefined
-          ? { jsonSchemaValidator: this.options.jsonSchemaValidator }
-          : {}),
+        jsonSchemaValidator: this.options.jsonSchemaValidator ?? REJECTING_SDK_JSON_SCHEMA_VALIDATOR,
       },
     );
 
@@ -954,6 +958,16 @@ export class UpstreamConnection {
         if (exceedsJsonDepth(projected.inputSchema, MAX_JSON_NESTING_DEPTH)) {
           schemaLimitViolations.push({ tool: projected.name, reason: 'nesting_too_deep' });
         } else if (Buffer.byteLength(JSON.stringify(projected.inputSchema), 'utf8') > MAX_INPUT_SCHEMA_BYTES) {
+          schemaLimitViolations.push({ tool: projected.name, reason: 'schema_too_large' });
+        } else if (
+          projected.outputSchema !== undefined &&
+          exceedsJsonDepth(projected.outputSchema, MAX_JSON_NESTING_DEPTH)
+        ) {
+          schemaLimitViolations.push({ tool: projected.name, reason: 'nesting_too_deep' });
+        } else if (
+          projected.outputSchema !== undefined &&
+          Buffer.byteLength(JSON.stringify(projected.outputSchema), 'utf8') > MAX_INPUT_SCHEMA_BYTES
+        ) {
           schemaLimitViolations.push({ tool: projected.name, reason: 'schema_too_large' });
         }
         tools.push(projected);

@@ -15,8 +15,6 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv';
-
 import { createFsPathInspector, createSqlWorkerParser } from '../adapters/index.js';
 import type { SqlWorkerParser } from '../adapters/index.js';
 import {
@@ -40,8 +38,8 @@ import type {
   SchemaValidator,
 } from '../contracts/ports.js';
 import type { Json, JsonObject } from '../contracts/types.js';
-import { createDefinitionHasher, createRe2Ajv, createSchemaValidator, escapeForTerminal } from '../integrity/index.js';
-import { createCallPipeline, createNonceStore, createSessionApprovals } from '../pipeline/index.js';
+import { createDefinitionHasher, createSchemaValidator, escapeForTerminal } from '../integrity/index.js';
+import { computeNonceTtlMs, createCallPipeline, createNonceStore, createSessionApprovals } from '../pipeline/index.js';
 import type { ManagedCallPipeline, NonceStore } from '../pipeline/index.js';
 import { compileToolSelector, createConditionValidators, createPolicyEngine, fullMatch } from '../policy/index.js';
 import { createConfirmStateSigner } from '../proxy/index.js';
@@ -404,7 +402,6 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
     maxMessageBytes: effectiveConfig.limits.maxResultBytes + JSON_RPC_ENVELOPE_OVERHEAD_BYTES,
     baseEnv: io.env,
     cwd: paths.cwd,
-    jsonSchemaValidator: new AjvJsonSchemaValidator(createRe2Ajv()),
     logger,
     redactor,
     onVerify: (snapshot) => catalogRef.current?.verifySnapshot(snapshot),
@@ -444,7 +441,9 @@ export function composeServeRuntime(options: ComposeServeOptions): ComposedServe
   catalogRef.current = catalog;
 
   const sessionApprovals = createSessionApprovals();
-  const nonceStore: NonceStore = createNonceStore({ ttlMs: effectiveConfig.confirm.timeoutMs });
+  const nonceStore: NonceStore = createNonceStore({
+    ttlMs: computeNonceTtlMs(effectiveConfig.confirm.timeoutMs),
+  });
 
   const pipeline = createCallPipeline({
     config: effectiveConfig,
@@ -603,7 +602,6 @@ export function composeLockRuntime(options: ComposeLockOptions): ComposedLockRun
     maxMessageBytes: loaded.config.limits.maxResultBytes + JSON_RPC_ENVELOPE_OVERHEAD_BYTES,
     baseEnv: io.env,
     cwd: paths.cwd,
-    jsonSchemaValidator: new AjvJsonSchemaValidator(createRe2Ajv()),
     logger,
     redactor,
     ...(options.upstreamOptions?.probeTimeoutMs !== undefined

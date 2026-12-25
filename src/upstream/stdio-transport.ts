@@ -140,6 +140,7 @@ export class WicketStdioTransport implements Transport {
   private stdoutChunks: Buffer[] = [];
   private stdoutBufferedBytes = 0;
   private stderrBuffer = '';
+  private discardingOverlongLine = false;
   private closed = false;
   private stopping = false;
   private closing: Promise<void> | undefined;
@@ -343,27 +344,55 @@ export class WicketStdioTransport implements Transport {
   }
 
   private handleStderrChunk(chunk: Buffer): void {
-    const text = chunk.toString('utf8');
-    this.stderrBuffer += text;
-    for (;;) {
-      const nlIndex = this.stderrBuffer.indexOf('\n');
-      if (nlIndex === -1) break;
-      let line = this.stderrBuffer.slice(0, nlIndex);
-      this.stderrBuffer = this.stderrBuffer.slice(nlIndex + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      this.logStderrLine(line);
-    }
-    if (this.stderrBuffer.length > MAX_STDERR_LINE_BYTES) {
-      this.logStderrLine(this.stderrBuffer.slice(0, MAX_STDERR_LINE_BYTES));
-      this.stderrBuffer = '';
+    let text = chunk.toString('utf8');
+    while (text.length > 0) {
+      if (this.discardingOverlongLine) {
+        const nlIndex = text.indexOf('\n');
+        if (nlIndex === -1) return;
+        this.discardingOverlongLine = false;
+        text = text.slice(nlIndex + 1);
+        continue;
+      }
+
+      const nlIndex = text.indexOf('\n');
+      if (nlIndex !== -1) {
+        const segment = text.slice(0, nlIndex);
+        text = text.slice(nlIndex + 1);
+        if (this.stderrBuffer.length + segment.length > MAX_STDERR_LINE_BYTES) {
+          const remaining = Math.max(0, MAX_STDERR_LINE_BYTES - this.stderrBuffer.length);
+          let line = this.stderrBuffer + segment.slice(0, remaining);
+          this.stderrBuffer = '';
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          this.logStderrLine(line);
+        } else {
+          let line = this.stderrBuffer + segment;
+          this.stderrBuffer = '';
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          this.logStderrLine(line);
+        }
+        continue;
+      }
+
+      if (this.stderrBuffer.length + text.length > MAX_STDERR_LINE_BYTES) {
+        const remaining = Math.max(0, MAX_STDERR_LINE_BYTES - this.stderrBuffer.length);
+        const prefix = this.stderrBuffer + text.slice(0, remaining);
+        this.stderrBuffer = '';
+        this.discardingOverlongLine = true;
+        this.logStderrLine(prefix);
+        return;
+      }
+
+      this.stderrBuffer += text;
+      return;
     }
   }
 
   private flushStderr(): void {
-    if (this.stderrBuffer.length > 0) {
+    if (!this.discardingOverlongLine && this.stderrBuffer.length > 0) {
       this.logStderrLine(this.stderrBuffer);
-      this.stderrBuffer = '';
     }
+    this.stderrBuffer = '';
+    this.discardingOverlongLine = false;
   }
 
   private logStderrLine(line: string): void {

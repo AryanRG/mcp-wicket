@@ -1,14 +1,14 @@
 /**
  * Unit tests for era-probe.ts and era-cache.ts (design 5.2, 8.2).
  */
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { UpstreamConnection } from '../../../src/upstream/connection.ts';
-import { DEFAULT_LEGACY_TTL_MS, EraCache } from '../../../src/upstream/era-cache.ts';
+import { DEFAULT_LEGACY_TTL_MS, EraCache, MAX_ERA_CACHE_BYTES } from '../../../src/upstream/era-cache.ts';
 import { extractAuthScheme, probeStdioEra } from '../../../src/upstream/era-probe.ts';
 import { groupAlive } from '../../../src/upstream/stdio-transport.ts';
 import { FakeDefinitionHasher } from '../../fakes/integrity.ts';
@@ -204,5 +204,59 @@ describe('EraCache', () => {
     expect(extractAuthScheme('Basic')).toBe('Basic');
     expect(extractAuthScheme('')).toBeUndefined();
     expect(extractAuthScheme(null)).toBeUndefined();
+  });
+
+  it('refuses symlinked era-cache.json, symlinked era-cache.key, and oversized era-cache.json cleanly (F-07)', () => {
+    const dir = join(workDir, 'cache-symlink');
+    mkdirSync(dir, { recursive: true });
+    const targetSecret = join(workDir, 'symlink-target.txt');
+    const targetPayload = JSON.stringify({
+      version: 1,
+      servers: {
+        s: { key: 'sha256:target', cachedAt: Date.now(), verdict: { kind: 'legacy' } },
+      },
+    });
+    writeFileSync(targetSecret, targetPayload, 'utf8');
+
+    const cachePath = join(dir, 'era-cache.json');
+    const keyPath = join(dir, 'era-cache.key');
+    symlinkSync(targetSecret, cachePath);
+
+    const keyTarget = join(workDir, 'symlink-key-target.bin');
+    const keyBytes = Buffer.alloc(32, 0xab);
+    writeFileSync(keyTarget, keyBytes);
+    symlinkSync(keyTarget, keyPath);
+
+    const logger = new FakeLogger();
+    const cache = new EraCache({ cachePath, logger });
+
+    // Symlinked era-cache.json must NOT be loaded.
+    expect(cache.get(stdioConfig('s', 'basic-stdio.ts'), 'sha256:target')).toBeUndefined();
+    expect(
+      logger.lines.some((line) => line.level === 'warn' && line.message.includes('could not read era cache')),
+    ).toBe(true);
+
+    // Persisting must NOT follow or overwrite the symlink target.
+    cache.set(stdioConfig('s', 'basic-stdio.ts'), 'sha256:new', { kind: 'legacy' });
+    expect(readFileSync(targetSecret, 'utf8')).toBe(targetPayload);
+
+    // Symlinked era-cache.key must NOT be read (falls back to ephemeral in-memory key).
+    const httpSrv = httpConfig('api', 'http://127.0.0.1:9999/mcp', {
+      headers: { Authorization: 'Bearer fake' },
+    });
+    const keyFromSymlinked = cache.cacheKey(httpSrv, 'sha256:h');
+    const cacheWithTargetKey = new EraCache({ hmacKey: keyBytes });
+    expect(keyFromSymlinked).not.toBe(cacheWithTargetKey.cacheKey(httpSrv, 'sha256:h'));
+    expect(logger.lines.some((line) => line.level === 'warn' && line.message.includes('era cache key'))).toBe(true);
+
+    // Oversized era-cache.json (> 1 MiB) must be refused cleanly.
+    const bigDir = join(workDir, 'cache-oversized');
+    mkdirSync(bigDir, { recursive: true });
+    const bigCachePath = join(bigDir, 'era-cache.json');
+    writeFileSync(bigCachePath, ' '.repeat(MAX_ERA_CACHE_BYTES + 128), 'utf8');
+    const bigLogger = new FakeLogger();
+    const bigCache = new EraCache({ cachePath: bigCachePath, logger: bigLogger });
+    expect(bigCache.get(stdioConfig('s', 'basic-stdio.ts'), 'sha256:x')).toBeUndefined();
+    expect(bigLogger.lines.some((line) => line.level === 'warn' && line.fields?.['code'] === 'EFBIG')).toBe(true);
   });
 });

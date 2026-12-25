@@ -280,4 +280,57 @@ describe('WicketStdioTransport', () => {
       await transport.close();
     }
   });
+
+  it('discards overlong unterminated stderr continuations so secrets straddling byte 4096 never leak (F-09)', async () => {
+    const logger = new FakeLogger();
+    const secretPrefix = 'straddle_prefix_';
+    const secretTail = ['tail', 'secret', 'value', 'abcdef0123456789'].join('_');
+    const fullSecret = `${secretPrefix}${secretTail}`;
+    const redactor = new FakeRedactor([fullSecret]);
+    const scriptPath = join(workDir, 'overlong-stderr.mjs');
+    writeFileSync(
+      scriptPath,
+      [
+        `const pad = 'X'.repeat(4090);`,
+        `process.stderr.write(pad + ${JSON.stringify(secretPrefix)});`,
+        `setTimeout(() => {`,
+        `  process.stderr.write(${JSON.stringify(secretTail)} + ' still_overlong\\nnormal_after_nl\\n');`,
+        `}, 40);`,
+        `process.stdin.resume();`,
+      ].join('\n'),
+    );
+
+    const transport = new WicketStdioTransport({
+      serverId: 'overlong-stderr',
+      command: process.execPath,
+      args: [scriptPath],
+      stdinGraceMs: 100,
+      termGraceMs: 100,
+      logger,
+      redactor,
+    });
+
+    await transport.start();
+    try {
+      await waitUntil(
+        () =>
+          logger.lines.some(
+            (line) => line.message === 'upstream stderr' && line.fields?.['text'] === 'normal_after_nl',
+          ),
+        3_000,
+      );
+      const stderrTexts = logger.lines
+        .filter((line) => line.message === 'upstream stderr')
+        .map((line) => String(line.fields?.['text'] ?? ''));
+
+      // The truncated first 4,096-byte prefix and the subsequent line after \n are logged;
+      // the continuation holding secretTail is discarded completely.
+      expect(stderrTexts).toContain('normal_after_nl');
+      expect(stderrTexts.join('\n')).not.toContain(fullSecret);
+      expect(stderrTexts.join('\n')).not.toContain(secretTail);
+      expect(stderrTexts.join('\n')).not.toContain('still_overlong');
+    } finally {
+      await transport.close();
+    }
+  });
 });

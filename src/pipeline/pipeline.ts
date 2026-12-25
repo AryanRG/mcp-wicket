@@ -60,7 +60,7 @@ import {
 } from './confirm.js';
 import type { EffectiveDecision } from './confirm.js';
 import { JsonLimitError, measureJsonBytes, sanitizeAndFreezeArgs } from './json.js';
-import { createNonceStore } from './nonces.js';
+import { computeNonceTtlMs, createNonceStore } from './nonces.js';
 import type { NonceStore } from './nonces.js';
 import { createSessionApprovals, isCoveredBySessionApprovals } from './session-approvals.js';
 
@@ -370,7 +370,7 @@ class CallPipelineImpl implements ManagedCallPipeline {
       this.#nonceStore = options.nonceStore;
       this.#ownsNonceStore = false;
     } else {
-      this.#nonceStore = createNonceStore({ ttlMs: options.config.confirm.timeoutMs });
+      this.#nonceStore = createNonceStore({ ttlMs: computeNonceTtlMs(options.config.confirm.timeoutMs) });
       this.#ownsNonceStore = true;
     }
     this.#logger = options.logger;
@@ -856,7 +856,23 @@ class CallPipelineImpl implements ManagedCallPipeline {
       const canAsk = req.connection.canConfirm && !this.#headless;
 
       if (req.confirmation === undefined) {
-        if (isCoveredBySessionApprovals(this.#sessionApprovals, sessionKey, confirmRules, req.connection.transport)) {
+        if (this.#headless) {
+          return this.#writeDeniedConfirmAndRefuse(
+            receipt,
+            tool.id,
+            livePin.definitionHash,
+            effective,
+            argSecrets,
+            frozenArgs,
+            req,
+            evalMs,
+            'CONFIRM_UNAVAILABLE',
+            'unavailable',
+            'Blocked by mcp-wicket (CONFIRM_UNAVAILABLE): Approval is required, but mcp-wicket is running in headless mode.',
+          );
+        } else if (
+          isCoveredBySessionApprovals(this.#sessionApprovals, sessionKey, confirmRules, req.connection.transport)
+        ) {
           confirmOutcome = 'session_remembered';
         } else if (!canAsk) {
           if (this.#config.confirm.unavailable === 'allow') {
@@ -939,7 +955,21 @@ class CallPipelineImpl implements ManagedCallPipeline {
         }
 
         if (evaluation.kind === 'ask_again') {
-          if (!canAsk) {
+          if (this.#headless) {
+            return this.#writeDeniedConfirmAndRefuse(
+              receipt,
+              tool.id,
+              livePin.definitionHash,
+              effective,
+              argSecrets,
+              frozenArgs,
+              req,
+              evalMs,
+              'CONFIRM_UNAVAILABLE',
+              'unavailable',
+              'Blocked by mcp-wicket (CONFIRM_UNAVAILABLE): Approval is required, but mcp-wicket is running in headless mode.',
+            );
+          } else if (!canAsk) {
             if (this.#config.confirm.unavailable === 'allow') {
               confirmOutcome = 'unavailable';
             } else {
@@ -1104,19 +1134,12 @@ class CallPipelineImpl implements ManagedCallPipeline {
         ? undefined
         : (update: ProgressUpdate): void => {
             try {
-              if (this.#config.secrets.results === 'allow') {
-                const escapedMsg =
-                  update.message === undefined
-                    ? undefined
-                    : escapeControlAndInvisible(update.message, { preserveNewlinesAndTabs: false });
-                onProgress({
-                  progress: update.progress,
-                  ...(update.total === undefined ? {} : { total: update.total }),
-                  ...(escapedMsg === undefined ? {} : { message: escapedMsg }),
-                });
-                return;
-              }
-              const redacted = this.#redactor.progress(tool.id, update);
+              const customRulesOnly = this.#config.secrets.results === 'allow';
+              const redacted = this.#redactor.progress(
+                tool.id,
+                update,
+                customRulesOnly ? { customRulesOnly: true } : undefined,
+              );
               if (redacted.found.length > 0) {
                 progressRedactions.push(...redacted.found);
                 if (this.#config.secrets.results === 'deny') {
@@ -1169,39 +1192,31 @@ class CallPipelineImpl implements ManagedCallPipeline {
       };
     }
 
-    let finalResult: UpstreamResult;
-    let resultRedactions: readonly RedactionCount[];
-    let unscanned = false;
-
-    if (this.#config.secrets.results === 'allow') {
-      finalResult = rawResult;
-      resultRedactions = [];
-    } else {
-      const redacted = this.#redactor.result(tool.id, rawResult);
-      resultRedactions = redacted.found;
-      unscanned = redacted.unscanned;
-      if (this.#config.secrets.results === 'deny' && redacted.found.length > 0) {
-        await this.#writeOutcomeBestEffort(
-          buildOutcomeRecord({
-            receipt,
-            status: 'blocked',
-            code: 'RESULT_BLOCKED',
-            durationMs,
-            resultBytes: rawSize.bytes,
-            redactions: mergeRedactionCounts(progressRedactions, redacted.found),
-            unscanned,
-          }),
-        );
-        return {
-          kind: 'refused',
-          code: 'RESULT_BLOCKED',
-          message:
-            'Blocked by mcp-wicket (RESULT_BLOCKED): Upstream result contained a secret. The upstream tool has already executed.',
+    const customRulesOnly = this.#config.secrets.results === 'allow';
+    const redacted = this.#redactor.result(tool.id, rawResult, customRulesOnly ? { customRulesOnly: true } : undefined);
+    const resultRedactions = redacted.found;
+    const unscanned = redacted.unscanned;
+    if (this.#config.secrets.results === 'deny' && redacted.found.length > 0) {
+      await this.#writeOutcomeBestEffort(
+        buildOutcomeRecord({
           receipt,
-        };
-      }
-      finalResult = redacted.value;
+          status: 'blocked',
+          code: 'RESULT_BLOCKED',
+          durationMs,
+          resultBytes: rawSize.bytes,
+          redactions: mergeRedactionCounts(progressRedactions, redacted.found),
+          unscanned,
+        }),
+      );
+      return {
+        kind: 'refused',
+        code: 'RESULT_BLOCKED',
+        message:
+          'Blocked by mcp-wicket (RESULT_BLOCKED): Upstream result contained a secret. The upstream tool has already executed.',
+        receipt,
+      };
     }
+    const finalResult = redacted.value;
 
     const mergedRedactions = mergeRedactionCounts(progressRedactions, resultRedactions);
     const finalSize = measureJsonBytes(finalResult, this.#config.limits.maxResultBytes);

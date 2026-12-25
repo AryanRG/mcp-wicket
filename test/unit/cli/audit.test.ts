@@ -240,4 +240,54 @@ describe('mcp-wicket audit CLI', () => {
       expect(io.err.join('')).toContain('mcp-wicket audit:');
     }
   });
+
+  it('succeeds offline when wicket.yaml references unset ${VAR} placeholders and resolves the exact raw-bytes configHash audit directory (F-08)', async () => {
+    const secretConfigPath = join(root, 'prod-wicket.yaml');
+    await writeFile(
+      secretConfigPath,
+      [
+        'version: 1',
+        'servers:',
+        '  prod:',
+        '    transport: http',
+        '    url: "https://api.example.com/mcp"',
+        '    headers:',
+        '      Authorization: "Bearer ${UNSET_PROD_SECRET}"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Seed an audit receipt under the configHash computed when the secret WAS set (as during `serve`).
+    const loadedWithSecret = await createConfigLoader().load(secretConfigPath, {
+      UNSET_PROD_SECRET: ['prod', 'secret', 'value', '0123456789abcdef'].join('_'),
+    });
+    const prodAuditDir = resolveAuditDir(loadedWithSecret.configHash, {
+      env: { XDG_STATE_HOME: stateDir },
+      platform: 'linux',
+    });
+    await mkdir(prodAuditDir, { recursive: true });
+    await writeFile(
+      join(prodAuditDir, 'audit-2026-12-24.jsonl'),
+      `${JSON.stringify(
+        buildDecisionRecord({
+          receipt: '01J00000000000000000000099',
+          ts: '2026-12-24T12:00:00.000Z',
+          tool: 'prod.query',
+          decision: 'allow',
+          rules: ['allow-prod'],
+          decidedBy: 'allow-prod',
+          decidingRules: ['allow-prod'],
+        }),
+      )}\n`,
+      'utf8',
+    );
+
+    // Run `mcp-wicket audit` WITHOUT UNSET_PROD_SECRET in io.env.
+    const io = fakeCommandIo({ XDG_STATE_HOME: stateDir });
+    const exit = await runAudit({ config: secretConfigPath, json: true }, io, { cwd: root, platform: 'linux' });
+    expect(exit).toBe(0);
+    const parsed = JSON.parse(io.out.join('')) as { records: { receipt: string }[] };
+    expect(parsed.records.map((r) => r.receipt)).toEqual(['01J00000000000000000000099']);
+  });
 });

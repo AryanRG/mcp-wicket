@@ -166,8 +166,21 @@ export interface LoadedConfig {
   readonly warnings: readonly string[];
 }
 
+export interface ConfigLoadOptions {
+  /**
+   * When true, unset `${VAR}` placeholders do not fail loading (used by offline
+   * commands such as `test` and `audit`). Placeholder syntax is still validated
+   * strictly and `configHash` still hashes the exact raw YAML bytes.
+   */
+  readonly allowUnsetEnv?: boolean;
+}
+
 export interface ConfigLoader {
-  load(path: string, env: Readonly<Record<string, string | undefined>>): Promise<LoadedConfig>;
+  load(
+    path: string,
+    env: Readonly<Record<string, string | undefined>>,
+    options?: ConfigLoadOptions,
+  ): Promise<LoadedConfig>;
   /** Validates and formats a new file for init. Input uses the YAML key names. */
   render(file: { readonly [k: string]: Json }, comments: Readonly<Record<string, string>>): string;
 }

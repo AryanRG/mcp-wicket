@@ -153,7 +153,7 @@ export async function runAudit(
     }
     let loaded;
     try {
-      loaded = await createConfigLoader().load(resolve(cwd, configOpt), io.env);
+      loaded = await createConfigLoader().load(resolve(cwd, configOpt), io.env, { allowUnsetEnv: true });
     } catch (error) {
       if (error instanceof ConfigError) {
         io.stderr(`mcp-wicket audit: ${error.message}\n`);

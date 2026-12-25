@@ -1,3 +1,5 @@
+import { request as httpRequest } from 'node:http';
+
 import { Client, ProtocolError, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { Transport } from '@modelcontextprotocol/client';
 import { describe, expect, it } from 'vitest';
@@ -8,6 +10,7 @@ import type { ConfirmPrompt } from '../../../src/contracts/confirm.ts';
 import type { ToolDefinition } from '../../../src/contracts/types.ts';
 import { createConfirmStateSigner, startWicketHttpServer } from '../../../src/proxy/index.ts';
 import type { WicketProxyDeps } from '../../../src/proxy/index.ts';
+import { clientSupportsFormElicitation } from '../../../src/proxy/server.ts';
 import {
   FakeAuditWriter,
   FakeCallPipeline,
@@ -292,6 +295,154 @@ describe('HTTP proxy server: modern and legacy eras (design 5.2, 5.9, 6.8)', () 
       expect(audit.records.some((r) => r.event === 'confirm_state_rejected')).toBe(true);
       // Confirm ProtocolError import is used and valid.
       expect(ProtocolError).toBeDefined();
+    } finally {
+      await client.close();
+      await httpHandle.close();
+    }
+  });
+
+  it('sends Connection: close on 413/400/401/403 rejections and cleans up mcpHandler on listen() error (F-06)', async () => {
+    const token = buildRuntimeToken();
+    const { deps } = makeHttpFixture('search');
+    const httpHandle = await startWicketHttpServer({ deps, port: 0, token, maxBodyBytes: 64, keepAliveSseMs: 0 });
+
+    const sendRaw = (headers: Record<string, string>, body = ''): Promise<{ status: number; connection?: string }> =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: httpHandle.port,
+            path: '/mcp',
+            method: 'POST',
+            headers: { Host: `127.0.0.1:${String(httpHandle.port)}`, ...headers },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                ...(typeof res.headers.connection === 'string' ? { connection: res.headers.connection } : {}),
+              });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(body);
+      });
+
+    try {
+      // 413 Payload Too Large -> Connection: close
+      const res413 = await sendRaw({
+        Authorization: `Bearer ${token}`,
+        'Content-Length': '128',
+      });
+      expect(res413.status).toBe(413);
+      expect(res413.connection?.toLowerCase()).toBe('close');
+
+      // 400 Bad Request (invalid Content-Length) -> Connection: close
+      const res400 = await sendRaw({
+        Authorization: `Bearer ${token}`,
+        'Content-Length': 'not-a-number',
+      });
+      expect(res400.status).toBe(400);
+      expect(res400.connection?.toLowerCase()).toBe('close');
+
+      // 401 Unauthorized -> Connection: close
+      const res401 = await sendRaw({ Authorization: 'Bearer wrong' });
+      expect(res401.status).toBe(401);
+      expect(res401.connection?.toLowerCase()).toBe('close');
+
+      // 403 Forbidden (Origin header) -> Connection: close
+      const res403 = await sendRaw({
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${token}`,
+      });
+      expect(res403.status).toBe(403);
+      expect(res403.connection?.toLowerCase()).toBe('close');
+
+      // Binding a second server on the same port fails cleanly with EADDRINUSE and closes its mcpHandler.
+      const { deps: deps2 } = makeHttpFixture('search');
+      await expect(
+        startWicketHttpServer({ deps: deps2, port: httpHandle.port, token, keepAliveSseMs: 1_000 }),
+      ).rejects.toMatchObject({ code: 'EADDRINUSE' });
+    } finally {
+      await httpHandle.close();
+    }
+  });
+
+  it('tightens clientSupportsFormElicitation and clamps allowSessionPermitted=false on HTTP transport (INFO #1)', async () => {
+    expect(clientSupportsFormElicitation(undefined)).toBe(false);
+    expect(clientSupportsFormElicitation({})).toBe(false);
+    expect(clientSupportsFormElicitation({ elicitation: {} })).toBe(true);
+    expect(clientSupportsFormElicitation({ elicitation: { form: {} } })).toBe(true);
+    expect(clientSupportsFormElicitation({ elicitation: { url: {} } })).toBe(false);
+    expect(
+      clientSupportsFormElicitation({ elicitation: { form: false } } as unknown as Parameters<
+        typeof clientSupportsFormElicitation
+      >[0]),
+    ).toBe(false);
+    expect(
+      clientSupportsFormElicitation({ elicitation: { form: null } } as unknown as Parameters<
+        typeof clientSupportsFormElicitation
+      >[0]),
+    ).toBe(false);
+
+    // Even if a pipeline erroneously returns allowSessionPermitted: true on HTTP, server.ts clamps it to false.
+    const token = buildRuntimeToken();
+    const { deps, pipeline } = makeHttpFixture('search');
+    const capturedSchemas: unknown[] = [];
+
+    const permissivePrompt: ConfirmPrompt = {
+      message: 'mcp-wicket: approve HTTP call?',
+      choices: ['allow_once', 'allow_session', 'deny'],
+      state: {
+        v: 1,
+        callDigest: 'sha256:http-clamp',
+        definitionHash: 'sha256:def',
+        policyHash: 'sha256:pol',
+        confirmRules: ['confirm-merges'],
+        allowSessionPermitted: true,
+        nonce: 'http-clamp-nonce-1',
+      },
+    };
+
+    pipeline.respondWith((req) => {
+      if (req.confirmation === undefined) {
+        return { kind: 'needs_confirmation', prompt: permissivePrompt };
+      }
+      expect(req.confirmation.state.allowSessionPermitted).toBe(false);
+      return {
+        kind: 'result',
+        result: { content: [{ type: 'text', text: 'clamped-ok' }] },
+        receipt: 'r-http-clamp',
+      };
+    });
+
+    const httpHandle = await startWicketHttpServer({ deps, port: 0, token, keepAliveSseMs: 0 });
+    const client = new Client(
+      { name: 'http-clamp', version: '1.0.0' },
+      {
+        versionNegotiation: { mode: { pin: '2026-07-28' } },
+        capabilities: { elicitation: { form: {} } },
+      },
+    );
+    client.setRequestHandler('elicitation/create', (req) => {
+      if ('requestedSchema' in req.params) {
+        capturedSchemas.push(req.params.requestedSchema);
+      }
+      return { action: 'accept', content: { decision: 'allow_once' } };
+    });
+
+    try {
+      await client.connect(makeHttpTransport(httpHandle.url, token));
+      const res = await client.callTool({
+        name: 'wicket_call',
+        arguments: { tool: 'github.merge_pr', arguments: { number: 12 } },
+      });
+      expect(res.content).toEqual([{ type: 'text', text: 'clamped-ok' }]);
+      expect(capturedSchemas).toHaveLength(1);
+      const schema = capturedSchemas[0] as { properties?: { decision?: { enum?: string[] } } };
+      expect(schema.properties?.decision?.enum).toEqual(['allow_once', 'deny']);
     } finally {
       await client.close();
       await httpHandle.close();

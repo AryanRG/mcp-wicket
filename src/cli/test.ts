@@ -447,7 +447,7 @@ export async function runTest(
 
   let loaded: LoadedConfig;
   try {
-    loaded = await createConfigLoader().load(resolve(cwd, configOpt), io.env);
+    loaded = await createConfigLoader().load(resolve(cwd, configOpt), io.env, { allowUnsetEnv: true });
   } catch (error) {
     if (error instanceof ConfigError) {
       io.stderr(`mcp-wicket test: ${error.message}\n`);

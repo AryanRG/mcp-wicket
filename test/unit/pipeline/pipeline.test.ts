@@ -704,20 +704,108 @@ describe('CallPipeline 13-step execution', () => {
         schemaValidator: createSchemaValidator(),
         redactor: createRedactor(),
         audit,
-        headless: true,
       }),
     );
 
     const res = await pipeline.execute({
       target: { kind: 'canonical', id: tool.id },
       args: { q: 'ok' },
-      connection: { transport: 'stdio', canConfirm: true },
+      connection: { transport: 'stdio', canConfirm: false },
       signal: new AbortController().signal,
     });
 
     expect(res.kind).toBe('result');
     expect(upstream.calls).toHaveLength(1);
     expect(audit.records[0]?.['confirm']).toBe('unavailable');
+  });
+
+  it('denies confirm rules and secrets.input=confirm under --headless even when confirm.unavailable=allow (F-02)', async () => {
+    const tool = pinnedTool('github.push');
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() =>
+      policyResult('confirm', {
+        decidingRules: ['confirm-writes'],
+        confirmRules: [{ id: 'confirm-writes', remember: 'none' }],
+      }),
+    );
+    const audit = new FakeAuditWriter();
+    const secretVal = ['headless', 'secret', 'token', '998877665544'].join('_');
+    const redactor = createRedactor({
+      configuredValues: [
+        { server: 'github', setting: 'env', name: 'GITHUB_TOKEN', variables: ['GITHUB_TOKEN'], value: secretVal },
+      ],
+    });
+
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig({
+          unsafe: true,
+          confirm: { unavailable: 'allow', timeoutMs: 300_000 },
+          secrets: { input: 'confirm', results: 'redact', entropy: 'audit', ignoreEnv: [] },
+        }),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor,
+        audit,
+        headless: true,
+      }),
+    );
+
+    // 1. Policy confirm rule under --headless + confirm.unavailable=allow MUST deny with CONFIRM_UNAVAILABLE.
+    const resRule = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'normal' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(resRule.kind).toBe('refused');
+    if (resRule.kind === 'refused') {
+      expect(resRule.code).toBe('CONFIRM_UNAVAILABLE');
+    }
+    expect(upstream.calls).toHaveLength(0);
+
+    // 2. Policy allow + secrets.input=confirm under --headless + confirm.unavailable=allow MUST also deny.
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-push'] }));
+    const resSecret = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: `contains ${secretVal}` },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(resSecret.kind).toBe('refused');
+    if (resSecret.kind === 'refused') {
+      expect(resSecret.code).toBe('CONFIRM_UNAVAILABLE');
+    }
+    expect(upstream.calls).toHaveLength(0);
+
+    // 3. Stale confirmation re-entry (ask_again) under --headless + confirm.unavailable=allow MUST also deny.
+    const resAskAgain = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: `contains ${secretVal}` },
+      connection: { transport: 'stdio', canConfirm: true },
+      confirmation: {
+        state: {
+          v: 1,
+          callDigest: 'sha256:mismatched-digest',
+          definitionHash: tool.definitionHash,
+          policyHash: policy.hash,
+          confirmRules: ['secrets.input'],
+          allowSessionPermitted: false,
+          nonce: 'headless-reentry-nonce',
+        } as unknown as VerifiedConfirmState,
+        answer: 'allow_once',
+      },
+      signal: new AbortController().signal,
+    });
+    expect(resAskAgain.kind).toBe('refused');
+    if (resAskAgain.kind === 'refused') {
+      expect(resAskAgain.code).toBe('CONFIRM_UNAVAILABLE');
+    }
+    expect(upstream.calls).toHaveLength(0);
   });
 
   it('records binary results as unscanned=true in outcome receipt and omits args when audit.arguments=none', async () => {
@@ -1333,5 +1421,93 @@ describe('CallPipeline 13-step execution', () => {
       expect(unicodeStrRes.message).toContain('\\u{202e}');
       expect(unicodeStrRes.message).toContain('\\u{200b}');
     }
+  });
+
+  it('still runs custom effect: redact rules and tracks binary unscanned=true when secrets.results=allow (F-04)', async () => {
+    const tool = pinnedTool('reports.export');
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const builtInSecret = ['built', 'in', 'known', 'secret', '0123456789abcdef'].join('_');
+    const customToken = 'ACCT-99887766';
+    const receivedProgress: ProgressUpdate[] = [];
+
+    upstream.respondWith((_tool, _args, emitProgress): UpstreamResult => {
+      emitProgress({
+        progress: 1,
+        total: 2,
+        message: `processing ${customToken} and ${builtInSecret}`,
+      });
+      return {
+        content: [
+          { type: 'text', text: `account=${customToken} builtin=${builtInSecret}` },
+          { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+        ],
+        structuredContent: { account: customToken, note: builtInSecret },
+      };
+    });
+
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow', { decidingRules: ['allow-export'] }));
+    const audit = new FakeAuditWriter();
+
+    const redactor = createRedactor({
+      configuredValues: [
+        { server: 'reports', setting: 'env', name: 'API_KEY', variables: ['API_KEY'], value: builtInSecret },
+      ],
+      rules: [
+        {
+          id: 'redact-account-ids',
+          effect: 'redact',
+          tools: ['reports.*'],
+          patterns: [{ name: 'account-id', regex: 'ACCT-[0-9]{8}' }],
+        },
+      ],
+    });
+
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig({
+          secrets: { input: 'confirm', results: 'allow', entropy: 'audit', ignoreEnv: [] },
+        }),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator(),
+        redactor,
+        audit,
+      }),
+    );
+
+    const res = await pipeline.execute({
+      target: { kind: 'canonical', id: tool.id },
+      args: { q: 'ok' },
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+      onProgress: (p) => receivedProgress.push(p),
+    });
+
+    expect(res.kind).toBe('result');
+    if (res.kind !== 'result') throw new Error('expected result');
+
+    // Custom redact rule MUST still redact in both result and progress.
+    const textItem = res.result.content[0] as { text?: string };
+    expect(textItem.text).toContain('[REDACTED:account-id]');
+    expect(textItem.text).not.toContain(customToken);
+    // Built-in secret detector MUST be disabled under secrets.results=allow.
+    expect(textItem.text).toContain(builtInSecret);
+
+    const structured = res.result.structuredContent as { account?: string; note?: string };
+    expect(structured.account).toBe('[REDACTED:account-id]');
+    expect(structured.note).toBe(builtInSecret);
+
+    expect(receivedProgress).toHaveLength(1);
+    expect(receivedProgress[0]?.message).toContain('[REDACTED:account-id]');
+    expect(receivedProgress[0]?.message).not.toContain(customToken);
+    expect(receivedProgress[0]?.message).toContain(builtInSecret);
+
+    // Binary content MUST still mark unscanned: true in outcome receipt and record custom redactions.
+    const outcome = audit.records.find((r) => r.event === 'outcome');
+    expect(outcome?.['unscanned']).toBe(true);
+    expect(outcome?.['redactions']).toEqual([{ type: 'account-id', count: 3 }]);
   });
 });

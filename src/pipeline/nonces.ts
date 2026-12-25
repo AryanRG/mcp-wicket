@@ -15,6 +15,18 @@ export const MAX_NONCE_ENTRIES = 10_000;
 /** Default confirmation TTL (5 minutes, matching config defaults in design 4.9). */
 export const DEFAULT_NONCE_TTL_MS = 300_000;
 
+/** Safety margin above second-rounded SDK requestState TTL to prevent replay windows. */
+export const NONCE_TTL_SAFETY_MARGIN_MS = 5_000;
+
+/**
+ * Computes a NonceStore TTL that strictly outlives the second-granularity signed
+ * requestState codec (`Math.max(1, Math.ceil(timeoutMs / 1000))` seconds + 5s margin).
+ */
+export function computeNonceTtlMs(confirmTimeoutMs: number): number {
+  const effectiveConfirmTtlMs = Math.max(1, Math.ceil(confirmTimeoutMs / 1000)) * 1000;
+  return effectiveConfirmTtlMs + NONCE_TTL_SAFETY_MARGIN_MS;
+}
+
 const MAX_NONCE_CHARS = 256;
 
 export type NonceConsumeResult =

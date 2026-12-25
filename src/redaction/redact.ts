@@ -11,7 +11,7 @@
  * - findInArgs() for pipeline step 6 without mutating arguments
  */
 import type { ConfiguredValue, RuleConfig, SecretsConfig, WicketConfig } from '../contracts/config.js';
-import type { Redacted, RedactionCount, Redactor, RedactorFactory } from '../contracts/ports.js';
+import type { Redacted, RedactionCount, RedactOptions, Redactor, RedactorFactory } from '../contracts/ports.js';
 import type { CanonicalToolId, Json, JsonObject, ProgressUpdate, UpstreamResult } from '../contracts/types.js';
 import {
   applySpans,
@@ -105,6 +105,7 @@ export interface WicketRedactor extends Redactor {
 
 interface ScanMode {
   readonly customDetectors: readonly PatternDetector[];
+  readonly useBuiltIns: boolean;
   readonly useEntropy: boolean;
   readonly useSensitiveKeys: boolean;
   readonly escapeControl: boolean;
@@ -131,9 +132,11 @@ class RedactorImpl implements WicketRedactor {
 
   #findSpans(input: string, mode: ScanMode): MatchSpan[] {
     if (input.length === 0) return [];
-    const spans = this.#knownValues.findSpans(input, PRIORITY_KNOWN_VALUE);
-    for (const detector of KNOWN_FORMAT_DETECTORS) {
-      runPatternDetector(input, detector, spans);
+    const spans: MatchSpan[] = mode.useBuiltIns ? this.#knownValues.findSpans(input, PRIORITY_KNOWN_VALUE) : [];
+    if (mode.useBuiltIns) {
+      for (const detector of KNOWN_FORMAT_DETECTORS) {
+        runPatternDetector(input, detector, spans);
+      }
     }
     for (const detector of mode.customDetectors) {
       runPatternDetector(input, detector, spans);
@@ -449,10 +452,12 @@ class RedactorImpl implements WicketRedactor {
     return { item: out, unscanned };
   }
 
-  #toolMode(tool: CanonicalToolId): ScanMode {
+  #toolMode(tool: CanonicalToolId, options?: RedactOptions): ScanMode {
+    const customRulesOnly = options?.customRulesOnly === true;
     return {
       customDetectors: detectorsForTool(this.#customRules, tool),
-      useEntropy: this.#entropyMode === 'all',
+      useBuiltIns: !customRulesOnly,
+      useEntropy: !customRulesOnly && this.#entropyMode === 'all',
       useSensitiveKeys: false,
       escapeControl: false,
     };
@@ -462,6 +467,7 @@ class RedactorImpl implements WicketRedactor {
     const counts = new Map<string, number>();
     const mode: ScanMode = {
       customDetectors: [],
+      useBuiltIns: true,
       useEntropy: this.#entropyMode !== 'off',
       useSensitiveKeys: false,
       escapeControl: true,
@@ -478,6 +484,7 @@ class RedactorImpl implements WicketRedactor {
     const counts = new Map<string, number>();
     const mode: ScanMode = {
       customDetectors: [],
+      useBuiltIns: true,
       useEntropy: this.#entropyMode !== 'off',
       useSensitiveKeys: true,
       escapeControl: true,
@@ -490,9 +497,9 @@ class RedactorImpl implements WicketRedactor {
     };
   }
 
-  result(tool: CanonicalToolId, value: UpstreamResult): Redacted<UpstreamResult> {
+  result(tool: CanonicalToolId, value: UpstreamResult, options?: RedactOptions): Redacted<UpstreamResult> {
     const counts = new Map<string, number>();
-    const mode = this.#toolMode(tool);
+    const mode = this.#toolMode(tool, options);
     let unscanned = false;
 
     const content: JsonObject[] = [];
@@ -520,9 +527,9 @@ class RedactorImpl implements WicketRedactor {
     };
   }
 
-  progress(tool: CanonicalToolId, value: ProgressUpdate): Redacted<ProgressUpdate> {
+  progress(tool: CanonicalToolId, value: ProgressUpdate, options?: RedactOptions): Redacted<ProgressUpdate> {
     const counts = new Map<string, number>();
-    const mode = this.#toolMode(tool);
+    const mode = this.#toolMode(tool, options);
 
     let message: string | undefined;
     if (value.message !== undefined) {
@@ -573,6 +580,7 @@ class RedactorImpl implements WicketRedactor {
     const counts = new Map<string, number>();
     const mode: ScanMode = {
       customDetectors: [],
+      useBuiltIns: true,
       useEntropy: this.#entropyMode === 'all',
       useSensitiveKeys: false,
       escapeControl: false,

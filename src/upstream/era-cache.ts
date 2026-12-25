@@ -9,7 +9,19 @@
  * - Directories use mode 0700 and files use mode 0600, written atomically.
  */
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -20,6 +32,11 @@ import type { Logger } from '../contracts/ports.js';
 import type { EraVerdict } from './era-probe.js';
 
 export const DEFAULT_LEGACY_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_ERA_KEY_BYTES = 64;
+export const MAX_ERA_CACHE_BYTES = 1024 * 1024;
+
+const O_NOFOLLOW_FLAG = (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
+const O_NONBLOCK_FLAG = (constants as Partial<typeof constants>).O_NONBLOCK ?? 0;
 
 export interface CachedEraLookup {
   readonly verdict: EraVerdict;
@@ -67,6 +84,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function errnoCode(error: unknown): string {
+  return (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+}
+
+function makeErrnoError(message: string, code: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
 function parseStoredEntry(value: unknown): StoredEraEntry | undefined {
   if (!isRecord(value)) return undefined;
   const key = value['key'];
@@ -83,8 +110,23 @@ function parseStoredEntry(value: unknown): StoredEraEntry | undefined {
   return undefined;
 }
 
+function assertNotSymlinkDir(dirPath: string): void {
+  const stat = lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw makeErrnoError('Era cache directory must be a real directory, not a symlink.', 'ELOOP');
+  }
+}
+
 function ensurePrivateDir(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    assertNotSymlinkDir(dirPath);
+  } catch (error) {
+    if (errnoCode(error) !== 'ENOENT') {
+      throw error;
+    }
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    assertNotSymlinkDir(dirPath);
+  }
   try {
     chmodSync(dirPath, 0o700);
   } catch {
@@ -92,12 +134,84 @@ function ensurePrivateDir(dirPath: string): void {
   }
 }
 
+function readBoundedFile(filePath: string, maxBytes: number): Buffer {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw makeErrnoError('Era cache path is not a regular file.', 'EINVAL');
+    }
+    if (stat.size > maxBytes) {
+      throw makeErrnoError(`Era cache file exceeds ${String(maxBytes)} byte limit.`, 'EFBIG');
+    }
+    const buffer = Buffer.alloc(Math.min(stat.size + 1, maxBytes + 1));
+    let offset = 0;
+    while (offset < buffer.length) {
+      const chunk = readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (chunk === 0) break;
+      offset += chunk;
+    }
+    if (offset > maxBytes) {
+      throw makeErrnoError(`Era cache file exceeds ${String(maxBytes)} byte limit.`, 'EFBIG');
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function writeAllFd(fd: number, data: Buffer): void {
+  let written = 0;
+  while (written < data.length) {
+    const n = writeSync(fd, data, written, data.length - written);
+    if (n <= 0) {
+      throw new Error('Short write while writing era cache file.');
+    }
+    written += n;
+  }
+}
+
+function writeExclusivePrivateFile(filePath: string, data: Buffer): void {
+  const dir = dirname(filePath);
+  ensurePrivateDir(dir);
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | O_NOFOLLOW_FLAG, 0o600);
+    writeAllFd(fd, data);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
 function writeFileAtomicPrivate(filePath: string, content: string): void {
   const dir = dirname(filePath);
   ensurePrivateDir(dir);
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    const existing = lstatSync(filePath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw makeErrnoError('Refusing to overwrite non-regular file or symlink in era cache.', 'ELOOP');
+    }
+  } catch (error) {
+    if (errnoCode(error) !== 'ENOENT') {
+      throw error;
+    }
+  }
+  const tmpPath = `${filePath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeExclusivePrivateFile(tmpPath, Buffer.from(content, 'utf8'));
     renameSync(tmpPath, filePath);
   } catch (error) {
     try {
@@ -187,31 +301,34 @@ export class EraCache {
     if (this.hmacKey !== undefined) return this.hmacKey;
     if (this.keyPath !== undefined) {
       try {
-        const existing = readFileSync(this.keyPath);
+        const existing = readBoundedFile(this.keyPath, MAX_ERA_KEY_BYTES);
         if (existing.length >= 32) {
           this.hmacKey = existing.subarray(0, 32);
           return this.hmacKey;
         }
-      } catch {
-        // Key does not exist yet; create one below.
+      } catch (error) {
+        const code = errnoCode(error);
+        if (code !== 'ENOENT') {
+          this.logger?.log('warn', 'could not read era cache key; refusing unsafe key file', { code });
+          this.hmacKey = randomBytes(32);
+          return this.hmacKey;
+        }
       }
       const generated = randomBytes(32);
       try {
-        const dir = dirname(this.keyPath);
-        ensurePrivateDir(dir);
-        writeFileSync(this.keyPath, generated, { mode: 0o600, flag: 'wx' });
+        writeExclusivePrivateFile(this.keyPath, generated);
         this.hmacKey = generated;
         return this.hmacKey;
       } catch {
-        // Another process may have created it concurrently; try reading again.
+        // Another process may have created it concurrently; try reading again safely.
         try {
-          const raced = readFileSync(this.keyPath);
+          const raced = readBoundedFile(this.keyPath, MAX_ERA_KEY_BYTES);
           if (raced.length >= 32) {
             this.hmacKey = raced.subarray(0, 32);
             return this.hmacKey;
           }
         } catch {
-          // Fall back to in-memory key if disk is unwritable.
+          // Fall back to in-memory key if disk is unwritable or unsafe.
         }
       }
       this.hmacKey = generated;
@@ -226,11 +343,12 @@ export class EraCache {
     if (this.cachePath === undefined) return map;
     let raw: string;
     try {
-      raw = readFileSync(this.cachePath, 'utf8');
+      assertNotSymlinkDir(dirname(this.cachePath));
+      raw = readBoundedFile(this.cachePath, MAX_ERA_CACHE_BYTES).toString('utf8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      if (errnoCode(error) !== 'ENOENT') {
         this.logger?.log('warn', 'could not read era cache; starting fresh', {
-          code: (error as NodeJS.ErrnoException).code ?? 'UNKNOWN',
+          code: errnoCode(error),
         });
       }
       return map;
@@ -261,7 +379,7 @@ export class EraCache {
       writeFileAtomicPrivate(this.cachePath, `${JSON.stringify(payload, null, 2)}\n`);
     } catch (error) {
       this.logger?.log('warn', 'failed to persist era cache', {
-        code: (error as NodeJS.ErrnoException).code ?? 'UNKNOWN',
+        code: errnoCode(error),
       });
     }
   }
