@@ -67,9 +67,13 @@ export function isDecodableJwt(candidate: string): boolean {
 }
 
 /** Filters out plain English words after "Bearer " (such as "Bearer token" or "Bearer certificate"). */
-function isLikelyBearerToken(token: string): boolean {
-  if (token.startsWith('[REDACTED:')) return false;
-  if (token.length < 8) return false;
+function isLikelyBearerToken(match: string): boolean {
+  if (match.startsWith('[REDACTED:') || match.length < 8) return false;
+  // A period can end a sentence. Keep internal dots and the full redaction span.
+  let end = match.length;
+  while (end > 0 && match[end - 1] === '.') end -= 1;
+  if (end === 0) return true;
+  const token = match.slice(0, end);
   let hasLower = false;
   let hasUpper = false;
   let hasDigit = false;

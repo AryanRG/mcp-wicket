@@ -480,6 +480,28 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
     }
   });
 
+  it('honors an idle timeout that expires during a refresh', async () => {
+    let checks = 0;
+    const manager = new UpstreamManager({
+      servers: new Map([['idle', stdioConfig('idle', 'basic-stdio.ts', { idleTimeoutMs: 100 })]]),
+      hasher: new FakeDefinitionHasher(),
+      refreshMs: 0,
+      onVerify: async () => {
+        checks += 1;
+        if (checks === 2) await new Promise<void>((resolve) => setTimeout(resolve, 150));
+        return false;
+      },
+    });
+    try {
+      await manager.connect('idle');
+      await manager.refresh('idle');
+      expect(checks).toBe(2);
+      await waitUntil(() => manager.status('idle')?.state === 'idle', 2_000);
+    } finally {
+      await manager.closeAll();
+    }
+  });
+
   it('starts eager servers in background, supports idle timeout, and stops all servers in parallel on closeAll', async () => {
     const childPidFile = join(workDir, 'mgr-stubborn-child.pid');
     const grandchildPidFile = join(workDir, 'mgr-stubborn-grandchild.pid');
@@ -769,6 +791,7 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
       await waitUntil(() => manager.status('multi-crash')?.state === 'backoff', 2_000);
       expect(manager.status('multi-crash')?.state).toBe('backoff');
       expect(manager.status('multi-crash')?.reason).toBe('error');
+      expect(manager.status('multi-crash')?.retryAfterMs).toBe(750);
 
       // Backoff is active at 749ms, proving 1 failure was recorded.
       nowMs += 749;
@@ -778,6 +801,23 @@ describe('UpstreamManager lifecycle and safety invariants', () => {
       nowMs += 1;
       const snap2 = await manager.connect('multi-crash');
       expect(snap2.generation).toBe(2);
+      // A successful reconnect resets backoff, but both crashes count toward the rolling circuit threshold.
+      await expect(
+        manager.call(
+          tool,
+          { value: 'd' },
+          {
+            pin: { tool: tool.id, definitionHash: tool.definitionHash, generation: snap2.generation },
+            signal: new AbortController().signal,
+          },
+        ),
+      ).rejects.toMatchObject({ code: 'UPSTREAM_OUTCOME_UNKNOWN' });
+      expect(manager.status('multi-crash')).toMatchObject({
+        state: 'failed',
+        reason: 'circuit_open',
+        retryAfterMs: 60_000,
+      });
+      await expect(manager.connect('multi-crash')).rejects.toThrow(/circuit is open/);
     } finally {
       await manager.closeAll(3_000);
     }

@@ -3,15 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DefinitionCache } from '../../../src/catalog/cache.ts';
 import { WicketCatalog } from '../../../src/catalog/index.ts';
 import type { CatalogUpstreamSource } from '../../../src/catalog/index.ts';
-import { createCanonicalToolId } from '../../../src/catalog/names.ts';
+import { assignExposedNames, createCanonicalToolId } from '../../../src/catalog/names.ts';
 import type { LockConfig, ServerConfig, StdioServerConfig, SurfaceConfig } from '../../../src/contracts/config.ts';
 import { WicketError } from '../../../src/contracts/errors.ts';
 import type { ToolDefinition } from '../../../src/contracts/types.ts';
+import { SurfaceBuilder } from '../../../src/proxy/surface.ts';
 import type { UpstreamSnapshot, UpstreamStatus } from '../../../src/upstream/connection.ts';
 import type { ListChangeReason } from '../../../src/upstream/list-changes.ts';
 import { UpstreamManager } from '../../../src/upstream/manager.ts';
@@ -198,6 +199,47 @@ describe('catalog/WicketCatalog', () => {
 
   afterEach(() => {
     rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('lists and resolves live direct tools without pins and removes stale names on refresh', () => {
+    const catalog = new WicketCatalog({
+      servers: new Map([['github', makeStdioServer('github')]]),
+      surface: defaultSurface({ mode: 'direct' }),
+      lock: defaultLock({ required: false }),
+      pinStore: new FakePinStore(),
+      hasher,
+      schemaValidator,
+      policy,
+    });
+    catalog.verifySnapshot(makeSnapshot('github', [getIssueDef]));
+    expect(catalog.exposedEntries().map((entry) => entry.exposedName)).toEqual(['github__get_issue']);
+    expect(catalog.resolveExposed('github__get_issue')?.definition).toEqual(getIssueDef);
+    catalog.verifySnapshot(makeSnapshot('github', [createIssueDef], 2));
+    expect(catalog.resolveExposed('github__get_issue')).toBeUndefined();
+    expect(catalog.resolveExposed('github__create_issue')?.id).toBe('github.create_issue');
+  });
+
+  it('reserves locked names when a newly allowed live tool collides with a hashed name', () => {
+    const server = makeStdioServer('github');
+    const locked = { ...getIssueDef, name: 'get.issue' };
+    const id = createCanonicalToolId('github', locked.name);
+    const reserved = assignExposedNames([id]).canonicalToExposed.get(id);
+    if (reserved === undefined) throw new Error('missing locked name');
+    const live = { ...createIssueDef, name: reserved.slice('github__'.length) };
+    const catalog = new WicketCatalog({
+      servers: new Map([['github', server]]),
+      surface: defaultSurface({ mode: 'direct' }),
+      lock: defaultLock({ onChange: 'warn' }),
+      pinStore: FakePinStore.from(hasher, { github: { launch: hasher.launch(server), tools: [locked] } }),
+      hasher,
+      schemaValidator,
+      policy,
+    });
+    catalog.verifySnapshot(makeSnapshot('github', [live, locked]));
+    expect(catalog.resolveExposed(reserved)?.id).toBe(id);
+    expect(catalog.exposedEntries()).toHaveLength(2);
+    const liveId = createCanonicalToolId('github', live.name);
+    expect(catalog.resolveExposed(catalog.exposedName(liveId) ?? '')?.id).toBe(liveId);
   });
 
   it('loads verified definitions from cache at startup without starting any upstream', () => {
@@ -491,6 +533,98 @@ describe('catalog/WicketCatalog', () => {
     });
   });
 
+  it('shares a retried first search list and freezes only the real exposed schemas', async () => {
+    const upstream = new ControlledUpstream();
+    const surface = defaultSurface({ expose: ['github.get_issue'] });
+    const catalog = new WicketCatalog({
+      servers: new Map([['github', makeStdioServer('github')]]),
+      surface,
+      lock: defaultLock({ required: false }),
+      pinStore: new FakePinStore(),
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+    });
+    const builder = new SurfaceBuilder(surface, catalog);
+    const list = () => builder.listToolsWhenReady(new AbortController().signal);
+    upstream.setHandler('github', async () => {
+      throw new WicketError('UPSTREAM_UNAVAILABLE', 'temporarily unavailable');
+    });
+    await expect(list()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+
+    upstream.setHandler('github', async () => makeSnapshot('github', [getIssueDef, createIssueDef]));
+    const [first, second] = await Promise.all([list(), list()]);
+    expect(upstream.connectCalls).toEqual(['github', 'github']);
+    expect(first).toEqual(second);
+    expect(first.find((tool) => tool.name === 'github__get_issue')?.inputSchema).toEqual(getIssueDef.inputSchema);
+    expect(catalog.resolveExposed('github__create_issue')).toBeUndefined();
+    catalog.verifySnapshot(makeSnapshot('github', [{ ...getIssueDef, description: 'changed' }], 2));
+    expect(await list()).toEqual(first);
+  });
+
+  it('retries discovery after backoff and circuit cooldown, and cancels a pending retry on shutdown', async () => {
+    vi.useFakeTimers();
+    const upstream = new ControlledUpstream();
+    const controller = new AbortController();
+    const catalog = new WicketCatalog({
+      servers: new Map([
+        ['github', makeStdioServer('github')],
+        ['other', makeStdioServer('other')],
+      ]),
+      surface: defaultSurface({ mode: 'direct' }),
+      lock: defaultLock({ required: false }),
+      pinStore: new FakePinStore(),
+      hasher,
+      schemaValidator,
+      policy,
+      upstream,
+    });
+    let attempts = 0;
+    upstream.setHandler('github', async () => {
+      attempts += 1;
+      if (attempts === 3) return makeSnapshot('github', [getIssueDef]);
+      upstream.setStatus('github', {
+        serverId: 'github',
+        generation: 0,
+        staleLegacyVerdict: false,
+        droppedNonJsonLines: 0,
+        state: attempts === 1 ? 'backoff' : 'failed',
+        reason: attempts === 1 ? 'error' : 'circuit_open',
+        retryAfterMs: attempts === 1 ? 100 : 1_000,
+      });
+      throw new WicketError('UPSTREAM_UNAVAILABLE', 'temporarily unavailable');
+    });
+    upstream.setHandler('other', async () => {
+      upstream.setStatus('other', {
+        serverId: 'other',
+        generation: 0,
+        staleLegacyVerdict: false,
+        droppedNonJsonLines: 0,
+        state: 'backoff',
+        reason: 'error',
+        retryAfterMs: 2_000,
+      });
+      throw new WicketError('UPSTREAM_UNAVAILABLE', 'temporarily unavailable');
+    });
+    try {
+      catalog.startBackgroundLoading(controller.signal);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(catalog.resolveExposed('github__get_issue')?.definition).toEqual(getIssueDef);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(upstream.connectCalls).toEqual(['github', 'other', 'github', 'github']);
+      expect(upstream.refreshCalls).toEqual([]);
+    } finally {
+      catalog.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('reports loadingServers during background cache warmup and clears once verified', async () => {
     const server = makeStdioServer('github', 'Issues and PRs');
     const pinStore = FakePinStore.from(hasher, {
@@ -503,7 +637,10 @@ describe('catalog/WicketCatalog', () => {
       await new Promise<void>((resolve) => {
         finishConnect = resolve;
       });
-      return makeSnapshot('github', [getIssueDef], 1);
+      const snapshot = makeSnapshot('github', [getIssueDef], 1);
+      // The composed manager calls onVerify before returning the snapshot.
+      catalog.verifySnapshot(snapshot);
+      return snapshot;
     });
 
     const catalog = new WicketCatalog({
@@ -518,6 +655,7 @@ describe('catalog/WicketCatalog', () => {
       logger,
     });
 
+    const verify = vi.spyOn(catalog, 'verifySnapshot');
     let notified = false;
     catalog.onVisibleChange(() => {
       notified = true;
@@ -533,6 +671,7 @@ describe('catalog/WicketCatalog', () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
 
     const afterLoaded = catalog.search('issue');
+    expect(verify).toHaveBeenCalledTimes(1);
     expect(afterLoaded.tools[0]?.id).toBe('github.get_issue');
     expect(afterLoaded.loadingServers).toBeUndefined();
     expect(notified).toBe(true);

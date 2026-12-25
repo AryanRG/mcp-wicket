@@ -153,7 +153,19 @@ describe('CallPipeline 13-step execution', () => {
     expect(audit.records).toHaveLength(2);
     expect(audit.records[0]?.event).toBe('decision');
     expect(audit.records[1]?.event).toBe('outcome');
+    expect(audit.records[1]?.status).toBe('ok');
     expect(audit.records[0]?.receipt).toBe(audit.records[1]?.receipt);
+
+    upstream.respondWith(() => ({ isError: true, content: [{ type: 'text', text: 'issue missing' }] }));
+    const failed = await pipeline.execute({
+      target: { kind: 'exposed', name: 'github__get_issue' },
+      args: input,
+      connection: { transport: 'stdio', canConfirm: true },
+      signal: new AbortController().signal,
+    });
+    expect(failed).toMatchObject({ kind: 'result', result: { isError: true } });
+    expect(audit.records.at(-1)).toMatchObject({ event: 'outcome', status: 'error' });
+    expect(upstream.calls).toHaveLength(2);
   });
 
   it('does not start a lazy server when policy denies a cached tool (step 7 before step 8)', async () => {
@@ -455,6 +467,47 @@ describe('CallPipeline 13-step execution', () => {
     expect(res.kind).toBe('result');
     expect(upstream.calls).toHaveLength(1);
     expect(logger.lines.some((l) => l.level === 'error')).toBe(true);
+  });
+
+  it('keeps argument limits separate from structured output limits and reports what failed', async () => {
+    const tool = pinnedTool('warehouse.query', {
+      outputSchema: { type: 'object', properties: { rows: { type: 'array', items: { type: 'integer' } } } },
+    });
+    const catalog = new FakeCatalog([tool]);
+    const upstream = new FakeUpstreamCaller(() => catalog.generation);
+    const policy = new FakePolicyEngine();
+    policy.decideWith(() => policyResult('allow'));
+    const limits = { ...makeConfig().limits, maxArrayItems: 1 };
+    const pipeline = track(
+      createCallPipeline({
+        config: makeConfig({ limits }),
+        catalog,
+        upstream,
+        policy,
+        schemaValidator: createSchemaValidator({ argumentLimits: limits }),
+        redactor: createRedactor(),
+        audit: new FakeAuditWriter(),
+      }),
+    );
+    const query = (rows: readonly (number | string)[]) => {
+      upstream.respondWith(() => ({ content: [], structuredContent: { rows } }));
+      return pipeline.execute({
+        target: { kind: 'canonical', id: tool.id },
+        args: {},
+        connection: { transport: 'stdio', canConfirm: true },
+        signal: new AbortController().signal,
+      });
+    };
+
+    expect(await query([1, 2])).toMatchObject({ kind: 'result', result: { structuredContent: { rows: [1, 2] } } });
+    expect(await query(['invalid'])).toMatchObject({
+      code: 'RESULT_BLOCKED',
+      message: expect.stringContaining('output schema validation'),
+    });
+    expect(await query(Array.from({ length: 100_001 }, () => 1))).toMatchObject({
+      code: 'RESULT_BLOCKED',
+      message: expect.stringContaining('structural limit'),
+    });
   });
 
   it('redacts results and progress messages, drops secret progress under secrets.results=deny, and blocks oversized/secret/invalid results', async () => {

@@ -140,7 +140,7 @@ describe('runServe startup validation and exit codes', () => {
     expect(ioServe.err.join('')).toContain('launch settings for required server "demo" changed');
   });
 
-  it('returns 3 when an eager required upstream fails to connect', async () => {
+  it.each(['eager', 'lazy'])('returns 3 when a required %s upstream fails during discovery', async (start) => {
     const dir = makeTempDir('wicket-serve-req-fail-');
     const stateDir = join(dir, 'state');
     const configPath = writeConfig(
@@ -153,7 +153,7 @@ describe('runServe startup validation and exit codes', () => {
         'servers:',
         '  broken:',
         '    transport: stdio',
-        '    start: eager',
+        `    start: ${start}`,
         '    required: true',
         `    command: ${JSON.stringify(process.execPath)}`,
         `    args: [${JSON.stringify(CRASHING)}]`,
@@ -179,7 +179,7 @@ describe('runServe startup validation and exit codes', () => {
 });
 
 describe('runServe HTTP loopback mode', () => {
-  it('binds 127.0.0.1, serves MCP with Bearer auth, never logs token, and shuts down cleanly on abort', async () => {
+  it.each(['direct', 'search'])('serves real %s schemas over authenticated loopback HTTP', async (mode) => {
     const dir = makeTempDir('wicket-serve-http-');
     const stateDir = join(dir, 'state');
     const configPath = writeConfig(
@@ -187,7 +187,8 @@ describe('runServe HTTP loopback mode', () => {
       [
         'version: 1',
         'surface:',
-        '  mode: direct',
+        `  mode: ${mode}`,
+        ...(mode === 'search' ? ['  expose: [demo.add]'] : []),
         'servers:',
         '  demo:',
         '    transport: stdio',
@@ -216,7 +217,8 @@ describe('runServe HTTP loopback mode', () => {
     });
 
     const servePromise = runServe({ config: configPath, transport: 'http', port: 0 }, io, {
-      paths: { cwd: dir, stateDir },
+      // Force a cache miss for search so the first list must wait for the live definition.
+      paths: { cwd: dir, stateDir, ...(mode === 'search' ? { cacheDir: join(dir, 'cold-cache') } : {}) },
       onHttpListening: (handle) => resolveHandle(handle),
     });
 
@@ -245,6 +247,10 @@ describe('runServe HTTP loopback mode', () => {
         expect(names).toContain('demo__add');
         expect(names).toContain('wicket_status');
         expect(names).not.toContain('demo__echo');
+        expect(listed.tools.find((tool) => tool.name === 'demo__add')).toMatchObject({
+          description: 'Add two numbers.',
+          inputSchema: { required: ['a', 'b'] },
+        });
 
         const result = await client.callTool({ name: 'demo__add', arguments: { a: 7, b: 8 } });
         expect(result.isError).not.toBe(true);
@@ -259,5 +265,54 @@ describe('runServe HTTP loopback mode', () => {
     const code = await servePromise;
     expect(code).toBe(0);
     expect(io.err.join('')).not.toContain(token);
+  });
+
+  it('exits 3 on the first lazy connection failure even when all definitions were cached', async () => {
+    const dir = makeTempDir('wicket-serve-lazy-');
+    const paths = { cwd: dir, stateDir: join(dir, 'state') };
+    const config = writeConfig(
+      dir,
+      [
+        'version: 1',
+        'surface: { mode: direct }',
+        'servers:',
+        '  broken:',
+        '    transport: stdio',
+        '    required: true',
+        `    command: ${JSON.stringify(process.execPath)}`,
+        `    args: [${JSON.stringify(CRASHING)}]`,
+        '    env: { VARIANT: "${TEST_VARIANT}" }',
+        'rules:',
+        '  - { id: allow-write, effect: allow, tools: [broken.write_item] }',
+        '',
+      ].join('\n'),
+    );
+    const lockIo = fakeCommandIo({ TEST_VARIANT: 'during-call' });
+    expect(await runLock({ config, yes: true }, lockIo, { paths })).toBe(0);
+    const token = ['test', 'required', 'lazy', 'upstream', '0123456789abcdef'].join('_');
+    const io = fakeCommandIo({ TEST_VARIANT: 'before-connect', WICKET_HTTP_TOKEN: token });
+    let listening: (handle: WicketHttpServerHandle) => void = () => undefined;
+    const ready = new Promise<WicketHttpServerHandle>((resolve) => {
+      listening = resolve;
+    });
+    const serving = runServe({ config, transport: 'http', port: 0 }, io, { paths, onHttpListening: listening });
+    const client = new Client({ name: 'lazy-client', version: '1.0.0' });
+    try {
+      const handle = await ready;
+      await client.connect(
+        new StreamableHTTPClientTransport(handle.url, {
+          requestInit: { headers: { Authorization: `Bearer ${token}` } },
+        }),
+      );
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toContain('broken__write_item');
+      // Shutdown can close the HTTP response before the client receives the refusal.
+      await client.callTool({ name: 'broken__write_item', arguments: { value: 'test' } }).catch(() => undefined);
+      expect(await serving).toBe(3);
+      expect(io.err.join('')).toContain('required upstream "broken" failed to start');
+    } finally {
+      io.controller.abort();
+      await client.close();
+      await serving;
+    }
   });
 });

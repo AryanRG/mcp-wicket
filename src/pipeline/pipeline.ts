@@ -49,6 +49,7 @@ import {
 import type { ConfirmOutcomeCode } from '../audit/writer.js';
 import { compareUtf16, createDefinitionHasher } from '../integrity/canonical.js';
 import { escapeForTerminal } from '../integrity/diff.js';
+import type { SchemaValidatorWithDiagnostics } from '../integrity/schema-validator.js';
 import { escapeControlAndInvisible } from '../redaction/redact.js';
 import {
   buildConfirmPrompt,
@@ -341,7 +342,7 @@ class CallPipelineImpl implements ManagedCallPipeline {
   readonly #catalog: Catalog;
   readonly #upstream: UpstreamCaller;
   readonly #policy: PolicyEngine;
-  readonly #schemaValidator: SchemaValidator;
+  readonly #schemaValidator: SchemaValidatorWithDiagnostics;
   readonly #redactor: Redactor;
   readonly #audit: AuditWriter;
   readonly #hasher: DefinitionHasher;
@@ -1241,8 +1242,11 @@ class CallPipelineImpl implements ManagedCallPipeline {
     }
 
     if (finalResult.structuredContent !== undefined) {
-      const outputValid = this.#schemaValidator.validateOutput(tool, finalResult.structuredContent);
-      if (!outputValid) {
+      const value = finalResult.structuredContent;
+      const validation =
+        this.#schemaValidator.validateOutputDetailed?.(tool, value) ??
+        (this.#schemaValidator.validateOutput(tool, value) ? 'ok' : 'invalid');
+      if (validation !== 'ok') {
         await this.#writeOutcomeBestEffort(
           buildOutcomeRecord({
             receipt,
@@ -1258,7 +1262,9 @@ class CallPipelineImpl implements ManagedCallPipeline {
           kind: 'refused',
           code: 'RESULT_BLOCKED',
           message:
-            'Blocked by mcp-wicket (RESULT_BLOCKED): Upstream structuredContent failed output schema validation after redaction. The upstream tool has already executed.',
+            validation === 'limit'
+              ? 'Blocked by mcp-wicket (RESULT_BLOCKED): Upstream structuredContent exceeded a structural limit. The upstream tool has already executed.'
+              : 'Blocked by mcp-wicket (RESULT_BLOCKED): Upstream structuredContent failed output schema validation after redaction. The upstream tool has already executed.',
           receipt,
         };
       }
@@ -1270,7 +1276,7 @@ class CallPipelineImpl implements ManagedCallPipeline {
     await this.#writeOutcomeBestEffort(
       buildOutcomeRecord({
         receipt,
-        status: 'ok',
+        status: finalResult.isError === true ? 'error' : 'ok',
         durationMs,
         resultBytes: finalSize.bytes,
         redactions: mergedRedactions,

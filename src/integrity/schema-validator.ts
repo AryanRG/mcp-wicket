@@ -16,6 +16,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { ErrorObject, ValidateFunction } from 'ajv/dist/core.js';
 import type { RegExpEngine, RegExpLike } from 'ajv/dist/types/index.js';
 
+import type { LimitsConfig } from '../contracts/config.js';
 import type { SchemaValidator } from '../contracts/ports.js';
 import type { CatalogTool, Json, JsonObject } from '../contracts/types.js';
 import { compileSearchPattern, PatternError, search } from '../policy/safe-regex.js';
@@ -35,6 +36,11 @@ export const MAX_EXPANDED_SCHEMA_NODES = 10_000;
 export const DEFAULT_MAX_ARRAY_ITEMS = 10_000;
 export const DEFAULT_MAX_OBJECT_KEYS = 1_000;
 export const DEFAULT_MAX_ARGUMENT_DEPTH = 32;
+
+// Results have a separate byte budget. Keep a finite ceiling on the work of
+// validating wide results, with tighter bounds for quadratic uniqueItems.
+const MAX_OUTPUT_COLLECTION_SIZE = 100_000;
+const MAX_OUTPUT_DEPTH = 32;
 
 const SUPPORTED_META_SCHEMAS = new Set([
   'https://json-schema.org/draft/2020-12/schema',
@@ -83,6 +89,9 @@ export interface SchemaValidatorOptions {
   readonly maxSchemaBytes?: number;
   readonly maxSchemaDepth?: number;
   readonly maxExpandedNodes?: number;
+  /** Configuration limits apply to arguments only. */
+  readonly argumentLimits?: Pick<LimitsConfig, 'maxArrayItems' | 'maxObjectKeys'>;
+  /** Programmatic validation bounds, including the quadratic uniqueItems guard. */
   readonly maxArrayItems?: number;
   readonly maxObjectKeys?: number;
   readonly maxArgumentDepth?: number;
@@ -356,7 +365,7 @@ function inspectSchemaExpansionInternal(root: JsonObject, maxExpandedNodes: numb
         }
         activeRefs.add(child);
         stack.push({ kind: 'exit', ref: child });
-        stack.push({ kind: 'enter', value: target, role: 'schema', isRoot: false });
+        stack.push({ kind: 'enter', value: target, role: 'schema', isRoot: target === root });
         continue;
       }
       if (key === 'pattern') {
@@ -433,7 +442,7 @@ export function requiresStrictTopLevelKeys(schema: JsonObject): boolean {
 
 interface ValueLimits {
   readonly maxArrayItems: number;
-  readonly maxObjectKeys?: number;
+  readonly maxObjectKeys: number;
   readonly maxDepth: number;
 }
 
@@ -466,7 +475,7 @@ function checkValueLimits(value: unknown, limits: ValueLimits): string | undefin
       return 'arguments must contain plain JSON values only';
     }
     const keys = Object.keys(current);
-    if (limits.maxObjectKeys !== undefined && keys.length > limits.maxObjectKeys) {
+    if (keys.length > limits.maxObjectKeys) {
       return `object exceeds maximum of ${String(limits.maxObjectKeys)} keys`;
     }
     for (const key of keys) {
@@ -506,19 +515,36 @@ interface CompiledSchemaEntry {
 
 type CacheEntry = CompiledSchemaEntry | { readonly ok: false; readonly reason: string };
 
+type OutputValidation = 'ok' | 'limit' | 'invalid';
+
+/** The pipeline accepts boolean-only validators from the frozen port as well. */
+export interface SchemaValidatorWithDiagnostics extends SchemaValidator {
+  validateOutputDetailed?(tool: CatalogTool, value: Json): OutputValidation;
+}
+
 /**
  * Creates the production SchemaValidator implementing `src/contracts/ports.ts`.
  */
-export function createSchemaValidator(options: SchemaValidatorOptions = {}): SchemaValidator {
+export function createSchemaValidator(options: SchemaValidatorOptions = {}): SchemaValidatorWithDiagnostics {
   const preLimits: PreCheckLimits = {
     maxSchemaBytes: options.maxSchemaBytes ?? MAX_SCHEMA_BYTES,
     maxSchemaDepth: options.maxSchemaDepth ?? MAX_SCHEMA_DEPTH,
     maxExpandedNodes: options.maxExpandedNodes ?? MAX_EXPANDED_SCHEMA_NODES,
   };
   const argLimits = {
-    maxArrayItems: options.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS,
-    maxObjectKeys: options.maxObjectKeys ?? DEFAULT_MAX_OBJECT_KEYS,
+    maxArrayItems: options.argumentLimits?.maxArrayItems ?? options.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS,
+    maxObjectKeys: options.argumentLimits?.maxObjectKeys ?? options.maxObjectKeys ?? DEFAULT_MAX_OBJECT_KEYS,
     maxDepth: options.maxArgumentDepth ?? DEFAULT_MAX_ARGUMENT_DEPTH,
+  };
+  const outputLimits: ValueLimits = {
+    maxArrayItems: MAX_OUTPUT_COLLECTION_SIZE,
+    maxObjectKeys: MAX_OUTPUT_COLLECTION_SIZE,
+    maxDepth: MAX_OUTPUT_DEPTH,
+  };
+  const uniqueOutputLimits: ValueLimits = {
+    maxArrayItems: Math.min(options.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS, DEFAULT_MAX_ARRAY_ITEMS),
+    maxObjectKeys: Math.min(options.maxObjectKeys ?? DEFAULT_MAX_OBJECT_KEYS, DEFAULT_MAX_OBJECT_KEYS),
+    maxDepth: Math.min(options.maxArgumentDepth ?? MAX_OUTPUT_DEPTH, MAX_OUTPUT_DEPTH),
   };
 
   const ajv = createRe2Ajv();
@@ -597,6 +623,21 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
     return compiled;
   }
 
+  function validateOutputDetailed(tool: CatalogTool, value: Json): OutputValidation {
+    if (tool.state === 'quarantined' || tool.definition === undefined) return 'invalid';
+    const outputSchema = tool.definition.outputSchema;
+    if (outputSchema === undefined) return 'ok';
+    const compiled = getOrCompile(outputSchema, false);
+    if (!compiled.ok) return 'invalid';
+    const limits = compiled.usesUniqueItems ? uniqueOutputLimits : outputLimits;
+    if (checkValueLimits(value, limits) !== undefined) return 'limit';
+    try {
+      return compiled.validate(value) ? 'ok' : 'invalid';
+    } catch {
+      return 'invalid';
+    }
+  }
+
   return {
     check(schema: JsonObject): CheckResult {
       const result = compileSchema(schema, true);
@@ -648,31 +689,9 @@ export function createSchemaValidator(options: SchemaValidatorOptions = {}): Sch
       }
     },
 
+    validateOutputDetailed,
     validateOutput(tool: CatalogTool, value: Json): boolean {
-      if (tool.state === 'quarantined' || tool.definition === undefined) {
-        return false;
-      }
-      const outputSchema = tool.definition.outputSchema;
-      if (outputSchema === undefined) {
-        return true;
-      }
-      const compiled = getOrCompile(outputSchema, false);
-      if (!compiled.ok) {
-        return false;
-      }
-      const outputLimits: ValueLimits = {
-        maxArrayItems: argLimits.maxArrayItems,
-        ...(compiled.usesUniqueItems ? { maxObjectKeys: argLimits.maxObjectKeys } : {}),
-        maxDepth: argLimits.maxDepth,
-      };
-      if (checkValueLimits(value, outputLimits) !== undefined) {
-        return false;
-      }
-      try {
-        return Boolean(compiled.validate(value));
-      } catch {
-        return false;
-      }
+      return validateOutputDetailed(tool, value) === 'ok';
     },
   };
 }

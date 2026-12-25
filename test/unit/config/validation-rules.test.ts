@@ -454,6 +454,12 @@ describe('url', () => {
     expect(await issues(url('schemes: [FILE]', 'deny'))).toHaveLength(1);
   });
 
+  it('rejects an unsupported embedded IPv4 host alongside a usable host at load time', async () => {
+    const error = await files.fail(url('hosts: [api.example.com, "[::ffff:7f00:1]"]'));
+    expect(error.issues.map((issue) => issue.path)).toEqual(['rules[0].when[0].url.hosts[1]']);
+    expect(error.message).not.toContain('7f00');
+  });
+
   it.each([
     'example.com.',
     'example.com:443',

@@ -168,6 +168,20 @@ describe('SchemaValidator (Ajv 2020-12 + RE2JS)', () => {
     ).toEqual({ ok: true });
   });
 
+  it('allows a local recursive reference to a root with an $id, but rejects nested identifiers', () => {
+    const tree = {
+      $id: 'https://example.invalid/tree',
+      type: 'object',
+      required: ['value'],
+      properties: { value: { type: 'integer' }, child: { $ref: '#' } },
+    };
+    expect(validator.check(tree)).toEqual({ ok: true });
+    const tool = makeTool(tree);
+    expect(validator.validateInput(tool, { value: 1, child: { value: 2 } })).toEqual({ ok: true });
+    expect(validator.validateInput(tool, { value: 1, child: {} }).ok).toBe(false);
+    expect(validator.check({ properties: { subtree: tree } }).ok).toBe(false);
+  });
+
   it('isolates top-level $id across tools (including local $defs) so separate tools never collide', () => {
     const s1: JsonObject = {
       $id: 'https://example.invalid/shared',
@@ -197,6 +211,28 @@ describe('SchemaValidator (Ajv 2020-12 + RE2JS)', () => {
 
     const protoArgs = JSON.parse('{"__proto__":{"polluted":true}}') as JsonObject;
     expect(limited.validateInput(tool, protoArgs).ok).toBe(false);
+  });
+
+  it('applies configured collection limits to arguments while retaining output validation', () => {
+    const limited = createSchemaValidator({ argumentLimits: { maxArrayItems: 1, maxObjectKeys: 1 } });
+    const rows = {
+      rows: [
+        { a: 1, b: 2 },
+        { a: 2, b: 3 },
+      ],
+    };
+    const schema = { type: 'object', properties: { rows: { type: 'array', uniqueItems: true } } };
+    const tool = makeTool(schema, { outputSchema: schema });
+    expect(limited.validateInput(tool, rows).ok).toBe(false);
+    expect(limited.validateOutput(tool, rows)).toBe(true);
+    expect(limited.validateOutput(tool, { rows: [1, 1] })).toBe(false);
+    const wide = makeTool({}, { outputSchema: { type: 'array' } });
+    expect(
+      validator.validateOutput(
+        wide,
+        Array.from({ length: 10_001 }, () => 1),
+      ),
+    ).toBe(true);
   });
 
   it('validates outputSchema and fails closed for quarantined or unloaded tools', () => {

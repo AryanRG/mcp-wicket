@@ -14,7 +14,6 @@ import type { Transport } from '@modelcontextprotocol/server';
 import { ConfigError, createConfigLoader } from '../config/index.js';
 import type { CommandIo, CommandModule, ExitCode } from '../contracts/cli.js';
 import type { LoadedConfig } from '../contracts/config.js';
-import { WicketError } from '../contracts/errors.js';
 import type { PinStore } from '../contracts/ports.js';
 import {
   createDefinitionHasher,
@@ -165,18 +164,6 @@ export async function runServe(
     }
   }
 
-  const runtime = composeServeRuntime({
-    loaded,
-    pinStore,
-    io,
-    ...(surfaceOpt !== undefined ? { surfaceOverride: surfaceOpt } : {}),
-    headless,
-    ...(httpToken !== undefined ? { httpToken } : {}),
-    ...(logLevelOpt !== undefined ? { logLevel: logLevelOpt } : {}),
-    ...(context.paths !== undefined ? { paths: context.paths } : {}),
-    ...(context.upstreamOptions !== undefined ? { upstreamOptions: context.upstreamOptions } : {}),
-  });
-
   const shutdownController = new AbortController();
   let exitCode: ExitCode = 0;
   let resolveDone: () => void = () => undefined;
@@ -199,33 +186,31 @@ export async function runServe(
     triggerShutdown(0);
   };
 
+  const runtime = composeServeRuntime({
+    loaded,
+    pinStore,
+    io,
+    ...(surfaceOpt !== undefined ? { surfaceOverride: surfaceOpt } : {}),
+    headless,
+    ...(httpToken !== undefined ? { httpToken } : {}),
+    ...(logLevelOpt !== undefined ? { logLevel: logLevelOpt } : {}),
+    ...(context.paths !== undefined ? { paths: context.paths } : {}),
+    ...(context.upstreamOptions !== undefined ? { upstreamOptions: context.upstreamOptions } : {}),
+    onConnectionFailure: (serverId, error) => {
+      if (shutdownController.signal.aborted) return;
+      if (error.code === 'UPSTREAM_AUTH_REQUIRED') io.stderr(`${error.message}\n`);
+      if (loaded.config.servers.get(serverId)?.required) {
+        io.stderr(`mcp-wicket serve: required upstream "${serverId}" failed to start.\n`);
+        triggerShutdown(3);
+      }
+    },
+  });
+
   if (io.signal.aborted) {
     await runtime.close();
     return 0;
   }
   io.signal.addEventListener('abort', onSignalAbort, { once: true });
-
-  const startUpstreamsInBackground = (): void => {
-    for (const [serverId, serverConfig] of runtime.config.servers) {
-      if (serverConfig.start !== 'eager') continue;
-      void runtime.upstreamManager.connect(serverId, shutdownController.signal).catch((error: unknown) => {
-        if (shutdownController.signal.aborted) return;
-        if (error instanceof WicketError && error.code === 'UPSTREAM_AUTH_REQUIRED') {
-          io.stderr(`${error.message}\n`);
-        } else {
-          runtime.logger.log('warn', 'eager upstream start failed', {
-            server: serverId,
-            code: error instanceof WicketError ? error.code : 'UNKNOWN',
-          });
-        }
-        if (serverConfig.required) {
-          io.stderr(`mcp-wicket serve: required upstream "${serverId}" failed to start.\n`);
-          triggerShutdown(3);
-        }
-      });
-    }
-    runtime.catalog.startBackgroundLoading(shutdownController.signal);
-  };
 
   if (transportOpt === 'stdio') {
     const input = context.transport === undefined ? (context.input ?? process.stdin) : undefined;
@@ -246,7 +231,7 @@ export async function runServe(
 
     // Start eager upstreams and uncached catalog warmup only AFTER the stdio server
     // is ready to answer server/discover and initialize (design 5.2, 5.7).
-    startUpstreamsInBackground();
+    runtime.catalog.startBackgroundLoading(shutdownController.signal);
 
     if (input !== undefined && input.readableEnded) {
       triggerShutdown(0);
@@ -289,7 +274,7 @@ export async function runServe(
   io.stderr(`mcp-wicket serve: listening on ${httpHandle.url.toString()} (surface: ${runtime.config.surface.mode})\n`);
   context.onHttpListening?.(httpHandle);
 
-  startUpstreamsInBackground();
+  runtime.catalog.startBackgroundLoading(shutdownController.signal);
 
   try {
     await donePromise;
