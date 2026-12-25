@@ -6,6 +6,7 @@
  * invisible Unicode escaping, missing/empty dirs, malformed JSONL resilience, and
  * AbortSignal-controlled --tail streaming.
  */
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -145,6 +146,28 @@ describe('mcp-wicket audit CLI', () => {
     expect(limitedJson.records[0]?.receipt).toBe('01J00000000000000000000002');
   });
 
+  it('counts unavailable confirmation as a denial only when the call was refused', async () => {
+    await mkdir(auditDir, { recursive: true });
+    const forwarded = buildDecisionRecord({
+      receipt: 'forwarded',
+      tool: 'github.get_issue',
+      decision: 'confirm',
+      confirm: 'unavailable',
+      rules: [],
+      decidedBy: 'default',
+      decidingRules: ['default'],
+    });
+    const refused = { ...forwarded, receipt: 'refused', decision: 'deny', code: 'CONFIRM_UNAVAILABLE' };
+    await writeFile(join(auditDir, 'confirm.jsonl'), `${JSON.stringify(forwarded)}\n${JSON.stringify(refused)}\n`);
+
+    const all = fakeCommandIo();
+    expect(await runAudit({}, all, { auditDir })).toBe(0);
+    expect(all.out.join('')).toContain('denied: 1');
+    const denied = fakeCommandIo();
+    expect(await runAudit({ denied: true, json: true }, denied, { auditDir })).toBe(0);
+    expect(JSON.parse(denied.out.join(''))).toMatchObject({ records: [refused] });
+  });
+
   it('escapes terminal control sequences and invisible Unicode characters in human output', async () => {
     await mkdir(auditDir, { recursive: true });
     const malicious = {
@@ -224,6 +247,43 @@ describe('mcp-wicket audit CLI', () => {
       .map((line) => JSON.parse(line) as { schemaVersion: number; receipt: string });
     expect(lines.map((l) => l.receipt)).toEqual(['01J00000000000000000000010', '01J00000000000000000000011']);
     expect(lines.every((l) => l.schemaVersion === 1)).toBe(true);
+  });
+
+  it('keeps partial lines, appends and new files across the --tail history boundary', async () => {
+    await mkdir(auditDir, { recursive: true });
+    const file = join(auditDir, 'first.jsonl');
+    const line = (receipt: string): string =>
+      JSON.stringify({ v: 1, event: 'decision', receipt, ts: '2026-12-24T11:00:00.000Z', decision: 'allow' });
+    const partial = line('c');
+    await writeFile(file, `${line('a')}\n${line('b')}\n${partial.slice(0, 12)}`);
+
+    const io = fakeCommandIo();
+    const seen: string[] = [];
+    const timeout = setTimeout(() => io.controller.abort(), 3000);
+    try {
+      const exit = await runAudit(
+        { tail: true, json: true, limit: 1 },
+        {
+          ...io,
+          stdout(text) {
+            const { receipt } = JSON.parse(text) as { receipt: string };
+            seen.push(receipt);
+            if (receipt === 'b') {
+              // Synchronously write while the CLI emits history, before the next directory scan.
+              appendFileSync(file, `${partial.slice(12)}\n${line('d')}\n`);
+              writeFileSync(join(auditDir, 'second.jsonl'), `${line('e')}\n`);
+            }
+            if (receipt === 'e') io.controller.abort();
+          },
+        },
+        { auditDir, pollIntervalMs: 25 },
+      );
+      expect(exit).toBe(0);
+    } finally {
+      clearTimeout(timeout);
+    }
+    expect(seen).toEqual(['b', 'c', 'd', 'e']);
+    expect(io.err).toEqual([]);
   });
 
   it('returns exit 2 for missing config, invalid --since, invalid --tool, or negative --limit', async () => {

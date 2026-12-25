@@ -95,6 +95,20 @@ function writeConfig(dir: string, yaml: string): string {
 }
 
 describe('runLock validation', () => {
+  it('creates the first empty lockfile only after approval and checks it cleanly', async () => {
+    const cwd = makeTempDir('wicket-lock-empty-');
+    const paths = { cwd, stateDir: join(cwd, 'state') };
+    const config = writeConfig(cwd, 'version: 1\nservers: {}\n');
+    const lockfile = join(cwd, 'wicket.lock.json');
+    expect(await runLock({ config }, fakeCommandIo(), { paths })).toBe(1);
+    expect(existsSync(lockfile)).toBe(false);
+    const io = fakeCommandIo();
+    expect(await runLock({ config, yes: true, json: true }, io, { paths })).toBe(0);
+    expect(JSON.parse(io.out.join(''))).toMatchObject({ firstLock: true, updated: true, accepted: [] });
+    expect((await readLockfileFile(lockfile)).size).toBe(0);
+    expect(await runLock({ config, check: true }, fakeCommandIo(), { paths })).toBe(0);
+  });
+
   it('returns 2 when --check is combined with --yes or --accept', async () => {
     const io1 = fakeCommandIo();
     expect(await runLock({ config: 'wicket.yaml', check: true, yes: true }, io1)).toBe(2);

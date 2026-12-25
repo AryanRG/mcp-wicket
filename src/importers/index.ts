@@ -295,6 +295,22 @@ export async function safeWriteOutputFile(
   return { path: resolved, backupPath };
 }
 
+/** Check the same snapshot before writing YAML and before installing the client entry. */
+export function preflightClientJson(target: EditableJsonTarget): Record<string, unknown> {
+  const parsed = parseJsonObject(target.path, target.snapshot.bytes);
+  for (const key of [target.containerKey, target.secondaryContainerKey]) {
+    if (key === undefined) continue;
+    const container = parsed[key];
+    if (isRecord(container) && Object.hasOwn(container, 'wicket')) {
+      throw new ImportError(
+        `refusing to replace the existing "wicket" entry in ${escapeControl(target.path)} (${key}). ` +
+          'Update the managed configuration directly or restore the original client backup before reinstalling.',
+      );
+    }
+  }
+  return parsed;
+}
+
 /**
  * Safely updates a standalone JSON client config (`.mcp.json`, Cursor `mcp.json`, or standalone JSON):
  * - Removes imported (and shadowed secondary-container) servers so the client cannot bypass wicket.
@@ -309,7 +325,7 @@ export async function installIntoClientJson(
   await assertNotSymlink(target.path, baseDir);
   await verifySnapshotUnchanged(target.snapshot, baseDir);
 
-  const parsed = parseJsonObject(target.path, target.snapshot.bytes);
+  const parsed = preflightClientJson(target);
   const existingContainer = parsed[target.containerKey];
   if (!isRecord(existingContainer)) {
     throw new ImportError(`expected "${target.containerKey}" object in ${escapeControl(target.path)}`);
@@ -319,7 +335,7 @@ export async function installIntoClientJson(
   const nextContainer: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(existingContainer)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    if (removeSet.has(key) || key === 'wicket') continue;
+    if (removeSet.has(key)) continue;
     nextContainer[key] = value;
   }
   nextContainer['wicket'] = wicketEntry;
@@ -333,7 +349,7 @@ export async function installIntoClientJson(
       nextSecondaryContainer = {};
       for (const [key, value] of Object.entries(existingSecondary)) {
         if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-        if (secondaryRemoveSet.has(key) || key === 'wicket') continue;
+        if (secondaryRemoveSet.has(key)) continue;
         nextSecondaryContainer[key] = value;
       }
     }

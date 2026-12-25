@@ -45,6 +45,7 @@ const MAX_LISTED_ISSUES = 20;
 
 const LONE_SURROGATE = /\p{Surrogate}/u;
 const CONTROL_CHARS = /\p{Cc}/u;
+const CANONICAL_TOOL_ID = /^[a-z][a-z0-9-]{0,23}\.[A-Za-z0-9_.-]{1,128}$/;
 const VALID_DECISIONS: ReadonlySet<string> = new Set(['allow', 'confirm', 'deny']);
 const ALLOWED_ROOT_KEYS: ReadonlySet<string> = new Set(['version', 'symlinks', 'cases']);
 const ALLOWED_CASE_KEYS: ReadonlySet<string> = new Set(['name', 'tool', 'args', 'expect']);
@@ -708,10 +709,17 @@ export function parseSuiteYaml(filePath: string, text: string): PolicyTestSuite 
       }
 
       const rawTool = rawCase['tool'];
+      const validTool = typeof rawTool === 'string' && CANONICAL_TOOL_ID.test(rawTool);
       if (!Object.hasOwn(rawCase, 'tool')) {
         problems.addAt(location, [...basePath, 'tool'], 'required key "tool" is missing');
       } else if (typeof rawTool !== 'string' || rawTool.length === 0) {
         problems.addAt(location, [...basePath, 'tool'], 'tool must be a non-empty string');
+      } else if (!validTool) {
+        problems.addAt(
+          location,
+          [...basePath, 'tool'],
+          'tool must be a valid canonical tool ID (e.g. github.get_issue)',
+        );
       }
 
       let argsObj: JsonObject = {};
@@ -787,13 +795,7 @@ export function parseSuiteYaml(filePath: string, text: string): PolicyTestSuite 
         }
       }
 
-      if (
-        typeof rawName === 'string' &&
-        rawName.trim() !== '' &&
-        typeof rawTool === 'string' &&
-        rawTool.length > 0 &&
-        expectObj !== undefined
-      ) {
+      if (typeof rawName === 'string' && rawName.trim() !== '' && validTool && expectObj !== undefined) {
         parsedCases.push(
           Object.freeze({
             name: rawName,

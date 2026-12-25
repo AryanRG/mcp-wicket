@@ -225,26 +225,11 @@ export async function runAudit(
     }
   };
 
-  const initial = await readAuditRecords(auditDir, filter);
-  for (const record of initial.records) {
-    emitRecord(record);
-  }
-  if (initial.malformedLines > 0) {
-    io.stderr(`mcp-wicket audit: skipped ${String(initial.malformedLines)} malformed line(s)\n`);
-  }
-
-  if (io.signal.aborted) {
-    return 0;
-  }
-
   await tailAuditRecords(auditDir, emitRecord, {
-    deniedOnly: deniedOpt,
-    ...(typeof toolOpt === 'string' ? { tool: toolOpt } : {}),
-    ...(typeof sinceOpt === 'string' ? { since: sinceOpt } : {}),
-    ...(context.nowMs !== undefined ? { nowMs: context.nowMs } : {}),
+    ...filter,
     signal: io.signal,
     ...(context.pollIntervalMs !== undefined ? { pollIntervalMs: context.pollIntervalMs } : {}),
-    fromStart: false,
+    fromStart: true,
     onMalformed: (count) => {
       io.stderr(`mcp-wicket audit: skipped ${String(count)} malformed line(s)\n`);
     },

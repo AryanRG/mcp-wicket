@@ -607,8 +607,9 @@ export async function runLock(
       return ok ? 0 : 1;
     }
 
-    // Update mode with no drift.
-    if (enriched.length === 0) {
+    // A missing lockfile still needs approval and creation when there are no servers.
+    const createEmptyLock = isFirstLock && sortedServerIds.length === 0;
+    if (enriched.length === 0 && !createEmptyLock) {
       cacheVerifiedLiveTools();
       if (jsonOutput) {
         const payload: { readonly [k: string]: Json } = {
@@ -647,7 +648,7 @@ export async function runLock(
     }
 
     // Short-circuit when no selected change can be pinned so we never prompt "Accept 0 change(s)".
-    if (acceptedItems.length === 0) {
+    if (acceptedItems.length === 0 && !createEmptyLock) {
       const reasons = [
         ...new Set(
           selected
@@ -684,7 +685,11 @@ export async function runLock(
     let approved = yesMode || parsedAccept.length > 0;
     if (!approved) {
       if (!io.isTty || jsonOutput) {
-        io.stderr('mcp-wicket lock: changes require approval; re-run with --yes or --accept <server|server.tool>\n');
+        io.stderr(
+          createEmptyLock
+            ? 'mcp-wicket lock: re-run with --yes to create an empty lockfile\n'
+            : 'mcp-wicket lock: changes require approval; re-run with --yes or --accept <server|server.tool>\n',
+        );
         if (jsonOutput) {
           const payload: { readonly [k: string]: Json } = {
             schemaVersion: 1,
@@ -703,7 +708,9 @@ export async function runLock(
         return 1;
       }
 
-      const question = `Accept ${String(acceptedItems.length)} change(s) and write ${escapeForTerminal(lockfilePath)}? [y/N] `;
+      const question = createEmptyLock
+        ? `No servers configured. Create empty lockfile ${escapeForTerminal(lockfilePath)}? [y/N] `
+        : `Accept ${String(acceptedItems.length)} change(s) and write ${escapeForTerminal(lockfilePath)}? [y/N] `;
       approved =
         context.promptConfirm !== undefined
           ? await context.promptConfirm(question, io.signal)

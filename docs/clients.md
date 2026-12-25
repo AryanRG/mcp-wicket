@@ -8,7 +8,7 @@
 
 `mcp-wicket init` imports servers from an existing client config, extracts every literal secret into `${VAR}` placeholders, and generates a safe starter `wicket.yaml` (`defaults.action: confirm`, `lock.required: true`, no active `allow` rules).
 
-Without `--write` or `--install`, `init` is always a dry run: it prints the proposed YAML to stdout and changes nothing on disk. It never starts or contacts any upstream server.
+Without `--write` or `--install`, `init` prints the proposed YAML to stdout and changes nothing on disk. It never starts or contacts upstream servers. Use either `--output <path>` or its alias `--config <path>` to choose the YAML file.
 
 ```bash
 # Dry run (inspect output first)
@@ -35,8 +35,9 @@ npx mcp-wicket init --restore /path/to/mcp.json.wicket-backup-...
 
 ### Safety guarantees in `init`
 
-- **Zero literal secrets in `wicket.yaml`:** every literal `env` value, HTTP header value, and credential-like CLI argument or URL credential becomes a `${VAR}` placeholder. With `--install`, those secret values move into the client's `wicket` entry `env` block (the same file that already held them). Without `--install`, `init` prints only the variable names to stderr.
-- **No bypass left behind:** when `--install` rewrites a standalone JSON file, it removes the imported server entries so the client cannot bypass `mcp-wicket`, and warns if the same servers appear in another scope.
+- **Secret handling.** Literal `env` and HTTP header values, credential-like CLI arguments and URL credentials become `${VAR}` placeholders. When `--install` updates JSON, it moves only values from that file into the new `wicket` entry's `env` block. The CLI prints variable names only.
+- **Existing installations.** If the target JSON already has a `wicket` entry, `--install` stops before writing either file. Update the managed YAML directly or restore the original client backup before reinstalling. `--force` only permits replacing the output YAML during installation.
+- **Imported servers.** `--install` removes imported entries from standalone JSON and warns about other scopes. Legacy SSE servers (`"type": "sse"`) are unsupported. They stay in the client and remain callable outside wicket.
 - **Safe file writes:** before modifying any file, `init` creates a mode `0600` backup next to the original, checks that the target has not changed since it was read, writes a temporary file with `O_CREAT | O_EXCL | O_NOFOLLOW`, and renames it into place. Symlink targets are refused.
 - **Pinned package version:** generated client entries pin an exact `mcp-wicket@<version>` package version so an unpinned runner cannot undermine pinning.
 
@@ -44,7 +45,9 @@ npx mcp-wicket init --restore /path/to/mcp.json.wicket-backup-...
 
 ## Per-client instructions
 
-After generating `wicket.yaml`, always run `mcp-wicket lock` to review and pin upstream tool definitions before starting your client:
+Before running `mcp-wicket lock` or `mcp-wicket budget`, set and export each variable listed by `init` in the shell that runs the command. Standalone commands read the shell environment even when `--install` stored values in the client's `wicket.env` block. For example, if the YAML references `${GITHUB_TOKEN}` and `${WAREHOUSE_READONLY_URL}`, both must be set in that shell.
+
+Run `mcp-wicket lock` to review and pin upstream tool definitions before starting your client.
 
 ```bash
 npx mcp-wicket lock --config /absolute/path/to/wicket.yaml
@@ -69,7 +72,7 @@ Keep `wicket.yaml` and `wicket.lock.json` outside writable workspace roots when 
 
 ### Codex
 
-1. Run `npx mcp-wicket init --from codex --write`.
+1. Run `npx mcp-wicket init --from codex --install` to write the YAML and print the TOML snippet. `--write` alone only writes the YAML.
 2. In `~/.codex/config.toml`:
    - Remove the imported `[mcp_servers.<name>]` tables so Codex cannot call those servers directly.
    - Add the printed `[mcp_servers.wicket]` table:
@@ -81,7 +84,7 @@ args = ["-y", "mcp-wicket@0.1.0", "serve", "--config", "/absolute/path/to/wicket
 env_vars = ["GITHUB_TOKEN", "WAREHOUSE_READONLY_URL"]
 ```
 
-3. Export the listed variables in your shell (or place them under `[mcp_servers.wicket.env]`).
+3. Export the listed variables in the shell that starts Codex, or supply them under `[mcp_servers.wicket.env]`. Also export them in the shell you use for `lock` and `budget`.
 4. Run `npx mcp-wicket lock --config /absolute/path/to/wicket.yaml`.
 
 ### Generic MCP clients (stdio)
