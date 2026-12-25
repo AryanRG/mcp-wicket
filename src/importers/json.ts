@@ -6,8 +6,8 @@
  */
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, open } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const MAX_IMPORT_BYTES = 1024 * 1024;
 
@@ -91,6 +91,8 @@ export interface EditableJsonTarget {
   readonly containerKey: 'mcpServers' | 'servers';
   readonly snapshot: FileSnapshot;
   readonly importedRawNames: readonly string[];
+  readonly secondaryContainerKey?: 'mcpServers' | 'servers';
+  readonly secondaryRemoveRawNames?: readonly string[];
 }
 
 export interface ImportResult {
@@ -129,11 +131,51 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Safely reads a regular, non-symlink file up to MAX_IMPORT_BYTES.
- * Uses O_NOFOLLOW so symlinks are rejected atomically without TOCTOU.
+ * Walks intermediate path segments strictly below `baseDir` with `lstat` and
+ * refuses traversal if any parent directory inside `baseDir` is a symlink.
+ * Segments above `baseDir` (such as OS symlinks like `/var -> /private/var`)
+ * are not walked so legitimate workspaces never trigger false positives.
  */
-export async function readSafeInputFile(filePath: string): Promise<FileSnapshot> {
-  const resolved = resolve(filePath);
+export async function assertNoSymlinkSegmentsUnder(baseDir: string, targetPath: string): Promise<void> {
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(resolvedBase, targetPath);
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return;
+  }
+
+  const segments = rel.split(/[\\/]+/).filter((segment) => segment !== '');
+  if (segments.length <= 1) return;
+
+  let current = resolvedBase;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    if (segment === undefined) continue;
+    current = join(current, segment);
+    try {
+      const stats = await lstat(current);
+      if (stats.isSymbolicLink()) {
+        throw new ImportError(`refusing to traverse symlink: ${escapeControl(current)}`);
+      }
+    } catch (error) {
+      if (error instanceof ImportError) throw error;
+      const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      throw new ImportError(`cannot inspect path: ${escapeControl(current)}`);
+    }
+  }
+}
+
+/**
+ * Safely reads a regular, non-symlink file up to MAX_IMPORT_BYTES.
+ * Uses O_NOFOLLOW so symlinks are rejected atomically without TOCTOU, and
+ * rejects symlinked parent directories under `baseDir` when provided.
+ */
+export async function readSafeInputFile(filePath: string, baseDir?: string): Promise<FileSnapshot> {
+  const resolved = baseDir === undefined ? resolve(filePath) : resolve(baseDir, filePath);
+  if (baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(baseDir, resolved);
+  }
   const safePath = escapeControl(resolved);
   const nonBlocking = (constants as Partial<typeof constants>).O_NONBLOCK ?? 0;
   const noFollow = (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
@@ -186,10 +228,10 @@ export async function readSafeInputFile(filePath: string): Promise<FileSnapshot>
 }
 
 /** Reads an optional discovery file. Returns undefined only if missing (ENOENT). */
-export async function readOptionalInputFile(filePath: string): Promise<FileSnapshot | undefined> {
-  const resolved = resolve(filePath);
+export async function readOptionalInputFile(filePath: string, baseDir?: string): Promise<FileSnapshot | undefined> {
+  const resolved = baseDir === undefined ? resolve(filePath) : resolve(baseDir, filePath);
   try {
-    return await readSafeInputFile(resolved);
+    return await readSafeInputFile(resolved, baseDir);
   } catch (error) {
     if (error instanceof ImportError && error.message.startsWith('file does not exist:')) {
       return undefined;
@@ -482,8 +524,9 @@ export async function importJson(options: ImportOptions): Promise<ImportResult> 
   if (options.inputPath === undefined || options.inputPath === '') {
     throw new ImportError('--input <path> is required when --from json is used');
   }
-  const resolved = resolve(options.cwd, options.inputPath);
-  const snapshot = await readSafeInputFile(resolved);
+  const cwd = resolve(options.cwd);
+  const resolved = resolve(cwd, options.inputPath);
+  const snapshot = await readSafeInputFile(resolved, cwd);
   const parsed = parseJsonObject(snapshot.path, snapshot.bytes);
 
   const hasMcpServers = isRecord(parsed['mcpServers']);
@@ -495,6 +538,8 @@ export async function importJson(options: ImportOptions): Promise<ImportResult> 
   const state = createCollectorState();
   const importedFromPrimary: string[] = [];
   let primaryKey: 'mcpServers' | 'servers' = 'mcpServers';
+  let secondaryContainerKey: 'mcpServers' | 'servers' | undefined;
+  let secondaryRemoveRawNames: string[] | undefined;
 
   if (hasMcpServers) {
     primaryKey = 'mcpServers';
@@ -511,6 +556,10 @@ export async function importJson(options: ImportOptions): Promise<ImportResult> 
         { sourcePath: snapshot.path, scope: 'servers' },
         state,
       );
+      secondaryContainerKey = 'servers';
+      secondaryRemoveRawNames = state.scopeOccurrences
+        .filter((entry) => entry.sourcePath === snapshot.path && entry.scope === 'servers')
+        .map((entry) => entry.rawName);
     }
   } else if (hasServers) {
     primaryKey = 'servers';
@@ -535,6 +584,12 @@ export async function importJson(options: ImportOptions): Promise<ImportResult> 
       containerKey: primaryKey,
       snapshot,
       importedRawNames: importedFromPrimary,
+      ...(secondaryContainerKey === undefined
+        ? {}
+        : {
+            secondaryContainerKey,
+            secondaryRemoveRawNames: secondaryRemoveRawNames ?? [],
+          }),
     },
     otherScopeServers: [],
   };

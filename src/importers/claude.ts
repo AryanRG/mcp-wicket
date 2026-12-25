@@ -83,7 +83,7 @@ export async function importClaude(options: ImportOptions): Promise<ImportResult
 
   if (options.inputPath !== undefined) {
     const resolved = resolve(cwd, options.inputPath);
-    const snapshot = await readSafeInputFile(resolved);
+    const snapshot = await readSafeInputFile(resolved, cwd);
     const parsed = parseJsonObject(snapshot.path, snapshot.bytes);
 
     if (isClaudeStateFile(snapshot.path, parsed)) {
@@ -134,7 +134,7 @@ export async function importClaude(options: ImportOptions): Promise<ImportResult
   let editableTarget: EditableJsonTarget | undefined;
   let manualTargetPath: string | undefined;
 
-  const projectSnap = await readOptionalInputFile(projectPath);
+  const projectSnap = await readOptionalInputFile(projectPath, cwd);
   if (projectSnap !== undefined) {
     readPaths.push(projectSnap.path);
     const parsed = parseJsonObject(projectSnap.path, projectSnap.bytes);

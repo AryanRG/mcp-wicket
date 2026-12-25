@@ -2,22 +2,31 @@
  * Secret extraction for `mcp-wicket init` (design 4.4).
  *
  * Rules:
- * 1. Existing `${VAR}` / `${VAR:-default}` references are preserved.
- * 2. Every literal `env` and header value becomes a `${NAME}` reference.
- * 3. Literals that look like credentials in `args` or URLs are replaced and flagged.
- * 4. If two servers use the same variable name with different values, names are
- *    prefixed with the server ID.
- * 5. Extracted literal values are returned separately for `--install` and are never
- *    embedded in generated YAML or printed in dry-run output.
+ * 1. Existing `${VAR}` / `${VAR:-default}` references are preserved (along with
+ *    template-only separators and `Bearer|Basic|Token ${VAR}` headers).
+ * 2. Every literal `env` and header value (including literal segments mixed with
+ *    `${VAR}`) becomes a `${NAME}` reference.
+ * 3. Literals that look like credentials in `args` or URLs (including mixed
+ *    literal + `${VAR}` values) are replaced and flagged.
+ * 4. If two servers use the same variable name with different values, or if an
+ *    extracted name collides with any existing `${VAR}` reference, names are
+ *    prefixed with the server ID and disambiguated.
+ * 5. Extracted literal values and their originating source paths are returned
+ *    separately for `--install` and are never embedded in generated YAML or
+ *    printed in dry-run output.
  */
-import type { ImportedServer, ImportedServerEntry } from './json.js';
+import { escapeControl, type ImportedServer, type ImportedServerEntry } from './json.js';
 
 const PURE_TEMPLATE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$/;
 const ANY_TEMPLATE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}/g;
 const ENV_PREFIX_TEMPLATE = /\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
-const BEARER_TEMPLATE = /^(Bearer|Basic|Token)\s+\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}$/i;
+const AUTH_SCHEME_PREFIX = /^(Bearer|Basic|Token)(\s+)([\s\S]+)$/i;
 const BEARER_LITERAL = /^(Bearer)\s+(\S+)$/i;
 const BASIC_LITERAL = /^(Basic)\s+([A-Za-z0-9+/=_-]{8,})$/i;
+const TEMPLATE_ONLY_SEPARATOR = /^[\s:;,/.|-]*$/;
+const STRUCTURAL_DELIM_LEAD = /^([\s:;,/]+)/;
+const STRUCTURAL_DELIM_TRAIL = /([\s:;,/]+)$/;
+const KEY_VALUE_PART = /^([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)([\s\S]*)$/;
 
 const SENSITIVE_FLAG_NAMES = new Set([
   'token',
@@ -54,6 +63,9 @@ const SENSITIVE_FLAG_NAMES = new Set([
   'session_token',
 ]);
 
+const SENSITIVE_FLAG_SUFFIX =
+  /(?:^|[-_])(?:token|api[-_]?key|api[-_]?token|secret(?:[-_]?key)?|password|passwd|pass|auth(?:[-_]?(?:token|key))?|access[-_]?(?:token|key)|bearer(?:[-_]?token)?|pat|private[-_]?key|client[-_]?secret|session[-_]?token|credential|credentials|jwt)$/i;
+
 const SENSITIVE_QUERY_KEYS = new Set([
   'api_key',
   'apikey',
@@ -80,6 +92,9 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'session_token',
   'private_key',
 ]);
+
+const SENSITIVE_QUERY_SUFFIX =
+  /(?:^|[-_])(?:token|api[-_]?key|api[-_]?token|secret(?:[-_]?key)?|password|passwd|pass|auth(?:[-_]?(?:token|key))?|access[-_]?(?:token|key)|bearer(?:[-_]?token)?|pat|private[-_]?key|client[-_]?secret|session[-_]?token|credential|credentials|jwt|sig|signature)$/i;
 
 const SENSITIVE_HEADER_NAMES = new Set([
   'authorization',
@@ -125,6 +140,8 @@ export interface SecretExtractionResult {
   readonly servers: readonly ImportedServerEntry[];
   /** Extracted literal values keyed by final variable name. Only for `--install` client env. */
   readonly extractedEnv: Readonly<Record<string, string>>;
+  /** Sorted originating source paths per extracted variable name (for cross-scope isolation on `--install`). */
+  readonly extractedVarSources: Readonly<Record<string, readonly string[]>>;
   /** Sorted list of all variable names required (extracted + preserved references). Names only. */
   readonly requiredVars: readonly string[];
   /** Sorted list of variable names created from literal extraction. Names only. */
@@ -135,12 +152,24 @@ export interface SecretExtractionResult {
 
 interface ExtractionSite {
   readonly serverId: string;
+  readonly sourcePath: string;
   readonly location: 'env' | 'header' | 'arg' | 'url';
   readonly baseVarName: string;
   readonly value: string;
   readonly flagged: boolean;
   readonly description: string;
   readonly apply: (finalVarName: string) => void;
+}
+
+interface MixedExtractionOptions {
+  readonly serverId: string;
+  readonly sourcePath: string;
+  readonly location: 'env' | 'header' | 'arg' | 'url';
+  readonly baseVarName: string;
+  readonly flagged: boolean;
+  readonly description: string;
+  readonly allowAuthScheme: boolean;
+  readonly allowKeyValueList: boolean;
 }
 
 function normalizeEnvSyntax(value: string): string {
@@ -159,6 +188,29 @@ function collectTemplateVars(value: string): string[] {
     if (match[1] !== undefined) vars.push(match[1]);
   }
   return vars;
+}
+
+/**
+ * Returns true only when `value` contains at least one `${VAR}` / `${VAR:-default}`
+ * reference and everything outside those references consists solely of safe
+ * template separators (plus an optional leading `Bearer|Basic|Token ` auth scheme
+ * when `allowAuthScheme` is true).
+ */
+function isTemplateOnly(value: string, allowAuthScheme: boolean): boolean {
+  if (collectTemplateVars(value).length === 0) return false;
+  let body = value;
+  if (allowAuthScheme) {
+    const scheme = AUTH_SCHEME_PREFIX.exec(body);
+    if (scheme?.[3] !== undefined) {
+      body = scheme[3];
+    }
+  }
+  const remainder = body.replace(ANY_TEMPLATE, '');
+  return TEMPLATE_ONLY_SEPARATOR.test(remainder);
+}
+
+function normalizeCamelToLower(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 }
 
 function sanitizeVarName(raw: string, fallbackPrefix: string): string {
@@ -186,16 +238,185 @@ function looksLikeKnownToken(value: string): boolean {
 }
 
 function isSensitiveFlag(name: string): boolean {
-  return SENSITIVE_FLAG_NAMES.has(name.toLowerCase());
+  const lower = name.toLowerCase();
+  if (SENSITIVE_FLAG_NAMES.has(lower)) return true;
+  return SENSITIVE_FLAG_SUFFIX.test(normalizeCamelToLower(name));
+}
+
+function isSensitiveQueryKey(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (SENSITIVE_QUERY_KEYS.has(lower)) return true;
+  return SENSITIVE_QUERY_SUFFIX.test(normalizeCamelToLower(name));
+}
+
+/**
+ * Extracts literal chunks from a string containing `${VAR}` templates while
+ * preserving template spans and pure structural separators.
+ */
+function extractChunkLiterals(
+  body: string,
+  baseVarName: string,
+  opts: MixedExtractionOptions,
+  sites: ExtractionSite[],
+  onChange: (nextBody: string) => void,
+): boolean {
+  const pieces: string[] = [];
+  let cursor = 0;
+  let foundAny = false;
+
+  const pushLiteral = (literal: string): void => {
+    if (literal === '') return;
+    if (TEMPLATE_ONLY_SEPARATOR.test(literal)) {
+      pieces.push(literal);
+      return;
+    }
+    const leadMatch = STRUCTURAL_DELIM_LEAD.exec(literal);
+    const lead = leadMatch?.[1] ?? '';
+    const afterLead = literal.slice(lead.length);
+    const trailMatch = STRUCTURAL_DELIM_TRAIL.exec(afterLead);
+    const trail = trailMatch?.[1] ?? '';
+    const core = afterLead.slice(0, afterLead.length - trail.length);
+
+    if (core === '') {
+      pieces.push(literal);
+      return;
+    }
+    if (lead !== '') pieces.push(lead);
+    const slotIndex = pieces.length;
+    pieces.push(core);
+    if (trail !== '') pieces.push(trail);
+    foundAny = true;
+    sites.push({
+      serverId: opts.serverId,
+      sourcePath: opts.sourcePath,
+      location: opts.location,
+      baseVarName,
+      value: core,
+      flagged: opts.flagged,
+      description: opts.description,
+      apply: (varName) => {
+        pieces[slotIndex] = `\${${varName}}`;
+        onChange(pieces.join(''));
+      },
+    });
+  };
+
+  ANY_TEMPLATE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ANY_TEMPLATE.exec(body)) !== null) {
+    if (match.index > cursor) {
+      pushLiteral(body.slice(cursor, match.index));
+    }
+    pieces.push(match[0]);
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < body.length) {
+    pushLiteral(body.slice(cursor));
+  }
+
+  if (foundAny) {
+    onChange(pieces.join(''));
+  }
+  return foundAny;
+}
+
+/**
+ * Extracts literal segments from a value that mixes `${VAR}` references with
+ * literal text (for example `Basic ${USER}:real_password`, `secret_prefix_${ENV}`,
+ * `session=real_secret; region=${REGION}`, or `Host=${HOST};Password=real_secret`).
+ */
+function extractMixedValue(
+  value: string,
+  opts: MixedExtractionOptions,
+  sites: ExtractionSite[],
+  onChange: (nextValue: string) => void,
+): boolean {
+  if (isTemplateOnly(value, opts.allowAuthScheme)) return false;
+
+  let schemePrefix = '';
+  let body = value;
+  if (opts.allowAuthScheme) {
+    const scheme = AUTH_SCHEME_PREFIX.exec(value);
+    if (scheme?.[1] !== undefined && scheme[2] !== undefined && scheme[3] !== undefined) {
+      schemePrefix = `${scheme[1]}${scheme[2]}`;
+      body = scheme[3];
+    }
+  }
+
+  // Handle semicolon-delimited `key=value` lists (such as Cookie headers or DSN strings).
+  if (opts.allowKeyValueList && body.includes(';') && body.includes('=')) {
+    const tokens = body.split(/(;\s*)/);
+    let allKeyValue = true;
+    let pairCount = 0;
+    for (let i = 0; i < tokens.length; i += 2) {
+      const part = tokens[i] ?? '';
+      if (part === '') continue;
+      if (!KEY_VALUE_PART.test(part)) {
+        allKeyValue = false;
+        break;
+      }
+      pairCount += 1;
+    }
+
+    if (allKeyValue && pairCount > 0) {
+      const pieces = [...tokens];
+      let foundAny = false;
+      for (let i = 0; i < tokens.length; i += 2) {
+        const part = tokens[i] ?? '';
+        if (part === '') continue;
+        const parsed = KEY_VALUE_PART.exec(part);
+        if (parsed?.[1] === undefined || parsed[2] === undefined || parsed[3] === undefined) continue;
+        const partKey = parsed[1];
+        const eq = parsed[2];
+        const partVal = parsed[3];
+        if (partVal === '' || isTemplateOnly(partVal, false)) continue;
+
+        const partBase = sanitizeVarName(`${opts.baseVarName}_${partKey}`, opts.baseVarName);
+        const pieceIdx = i;
+        if (collectTemplateVars(partVal).length === 0) {
+          foundAny = true;
+          sites.push({
+            serverId: opts.serverId,
+            sourcePath: opts.sourcePath,
+            location: opts.location,
+            baseVarName: partBase,
+            value: partVal,
+            flagged: opts.flagged,
+            description: opts.description,
+            apply: (varName) => {
+              pieces[pieceIdx] = `${partKey}${eq}\${${varName}}`;
+              onChange(`${schemePrefix}${pieces.join('')}`);
+            },
+          });
+        } else if (
+          extractChunkLiterals(partVal, partBase, opts, sites, (nextPartVal) => {
+            pieces[pieceIdx] = `${partKey}${eq}${nextPartVal}`;
+            onChange(`${schemePrefix}${pieces.join('')}`);
+          })
+        ) {
+          foundAny = true;
+        }
+      }
+      if (foundAny) {
+        onChange(`${schemePrefix}${pieces.join('')}`);
+      }
+      return foundAny;
+    }
+  }
+
+  return extractChunkLiterals(body, opts.baseVarName, opts, sites, (nextBody) => {
+    onChange(`${schemePrefix}${nextBody}`);
+  });
 }
 
 /**
  * Replaces URL userinfo passwords and credential-like query parameter values
- * without re-encoding `${VAR}` placeholders.
+ * (including mixed literal + `${VAR}` values) without re-encoding `${VAR}` placeholders.
  */
 function scanUrlCredentials(
   rawUrl: string,
   serverId: string,
+  sourcePath: string,
   location: 'url' | 'arg',
   sites: ExtractionSite[],
   onChange: (nextUrl: string) => void,
@@ -231,24 +452,49 @@ function scanUrlCredentials(
     if (colonIndex !== -1) {
       const passwordStart = userinfoStart + colonIndex + 1;
       const password = rawUrl.slice(passwordStart, userinfoEnd);
-      if (password !== '' && !isPureTemplate(password) && collectTemplateVars(password).length === 0) {
+      if (password !== '' && !isTemplateOnly(password, false)) {
         pieces.push(rawUrl.slice(cursor, passwordStart));
         const slotIndex = pieces.length;
         pieces.push(password);
         cursor = userinfoEnd;
-        foundAny = true;
-        sites.push({
-          serverId,
-          location,
-          baseVarName: location === 'url' ? 'URL_PASSWORD' : 'ARG_URL_PASSWORD',
-          value: password,
-          flagged: true,
-          description: 'URL userinfo password',
-          apply: (varName) => {
-            pieces[slotIndex] = `\${${varName}}`;
-            onChange(pieces.join(''));
-          },
-        });
+        const baseVarName = location === 'url' ? 'URL_PASSWORD' : 'ARG_URL_PASSWORD';
+        if (collectTemplateVars(password).length === 0) {
+          foundAny = true;
+          sites.push({
+            serverId,
+            sourcePath,
+            location,
+            baseVarName,
+            value: password,
+            flagged: true,
+            description: 'URL userinfo password',
+            apply: (varName) => {
+              pieces[slotIndex] = `\${${varName}}`;
+              onChange(pieces.join(''));
+            },
+          });
+        } else if (
+          extractMixedValue(
+            password,
+            {
+              serverId,
+              sourcePath,
+              location,
+              baseVarName,
+              flagged: true,
+              description: 'URL userinfo password',
+              allowAuthScheme: false,
+              allowKeyValueList: false,
+            },
+            sites,
+            (nextPass) => {
+              pieces[slotIndex] = nextPass;
+              onChange(pieces.join(''));
+            },
+          )
+        ) {
+          foundAny = true;
+        }
       }
     } else if (looksLikeKnownToken(userinfo)) {
       pieces.push(rawUrl.slice(cursor, userinfoStart));
@@ -258,6 +504,7 @@ function scanUrlCredentials(
       foundAny = true;
       sites.push({
         serverId,
+        sourcePath,
         location,
         baseVarName: location === 'url' ? 'URL_TOKEN' : 'ARG_URL_TOKEN',
         value: userinfo,
@@ -284,29 +531,51 @@ function scanUrlCredentials(
         const key = rawUrl.slice(paramStart, eqIndex);
         const valStart = eqIndex + 1;
         const val = rawUrl.slice(valStart, paramEnd);
-        if (
-          val !== '' &&
-          !isPureTemplate(val) &&
-          collectTemplateVars(val).length === 0 &&
-          (SENSITIVE_QUERY_KEYS.has(key.toLowerCase()) || looksLikeKnownToken(val))
-        ) {
+        if (val !== '' && !isTemplateOnly(val, false) && (isSensitiveQueryKey(key) || looksLikeKnownToken(val))) {
+          const safeKey = escapeControl(key);
+          const baseVarName = sanitizeVarName(key, 'URL');
+          const description = `URL query parameter "${safeKey}"`;
           pieces.push(rawUrl.slice(cursor, valStart));
           const slotIndex = pieces.length;
           pieces.push(val);
           cursor = paramEnd;
-          foundAny = true;
-          sites.push({
-            serverId,
-            location,
-            baseVarName: sanitizeVarName(key, 'URL'),
-            value: val,
-            flagged: true,
-            description: `URL query parameter "${key}"`,
-            apply: (varName) => {
-              pieces[slotIndex] = `\${${varName}}`;
-              onChange(pieces.join(''));
-            },
-          });
+          if (collectTemplateVars(val).length === 0) {
+            foundAny = true;
+            sites.push({
+              serverId,
+              sourcePath,
+              location,
+              baseVarName,
+              value: val,
+              flagged: true,
+              description,
+              apply: (varName) => {
+                pieces[slotIndex] = `\${${varName}}`;
+                onChange(pieces.join(''));
+              },
+            });
+          } else if (
+            extractMixedValue(
+              val,
+              {
+                serverId,
+                sourcePath,
+                location,
+                baseVarName,
+                flagged: true,
+                description,
+                allowAuthScheme: false,
+                allowKeyValueList: false,
+              },
+              sites,
+              (nextVal) => {
+                pieces[slotIndex] = nextVal;
+                onChange(pieces.join(''));
+              },
+            )
+          ) {
+            foundAny = true;
+          }
         }
       }
       paramStart = paramEnd + 1;
@@ -324,6 +593,7 @@ function scanHeaderArg(
   rawHeader: string,
   prefix: string,
   serverId: string,
+  sourcePath: string,
   sites: ExtractionSite[],
   onChange: (nextArg: string) => void,
 ): boolean {
@@ -333,23 +603,54 @@ function scanHeaderArg(
   const rest = rawHeader.slice(colonIndex + 1);
   const leadingSpace = /^\s*/.exec(rest)?.[0] ?? '';
   const headerValue = rest.slice(leadingSpace.length);
-  if (headerValue === '' || isPureTemplate(headerValue) || BEARER_TEMPLATE.test(headerValue)) return false;
+  if (headerValue === '' || isTemplateOnly(headerValue, true)) return false;
 
-  const sensitive = SENSITIVE_HEADER_NAMES.has(headerName.toLowerCase()) || looksLikeKnownToken(headerValue);
+  const hasAuthSchemeMixed = collectTemplateVars(headerValue).length > 0 && /^(?:Bearer|Basic)\s+\S/i.test(headerValue);
+  const sensitive =
+    SENSITIVE_HEADER_NAMES.has(headerName.toLowerCase()) ||
+    isSensitiveFlag(headerName) ||
+    looksLikeKnownToken(headerValue) ||
+    BEARER_LITERAL.test(headerValue) ||
+    BASIC_LITERAL.test(headerValue) ||
+    hasAuthSchemeMixed;
   if (!sensitive) return false;
 
+  const safeHeaderName = escapeControl(headerName);
+  const description = `credential in header argument "${safeHeaderName}"`;
+
+  if (collectTemplateVars(headerValue).length > 0) {
+    return extractMixedValue(
+      headerValue,
+      {
+        serverId,
+        sourcePath,
+        location: 'arg',
+        baseVarName: sanitizeVarName(headerName, 'HEADER'),
+        flagged: true,
+        description,
+        allowAuthScheme: true,
+        allowKeyValueList: true,
+      },
+      sites,
+      (nextVal) => {
+        onChange(`${prefix}${headerName}:${leadingSpace}${nextVal}`);
+      },
+    );
+  }
+
   const bearer = BEARER_LITERAL.exec(headerValue);
-  if (bearer?.[1] !== undefined && bearer[2] !== undefined && collectTemplateVars(bearer[2]).length === 0) {
+  if (bearer?.[1] !== undefined && bearer[2] !== undefined) {
     const scheme = bearer[1];
     const token = bearer[2];
     sites.push({
       serverId,
+      sourcePath,
       location: 'arg',
       baseVarName:
         headerName.toLowerCase() === 'authorization' ? 'AUTHORIZATION_TOKEN' : sanitizeVarName(headerName, 'HEADER'),
       value: token,
       flagged: true,
-      description: `credential in header argument "${headerName}"`,
+      description,
       apply: (varName) => {
         onChange(`${prefix}${headerName}:${leadingSpace}${scheme} \${${varName}}`);
       },
@@ -357,14 +658,34 @@ function scanHeaderArg(
     return true;
   }
 
-  if (collectTemplateVars(headerValue).length > 0) return false;
+  const basic = BASIC_LITERAL.exec(headerValue);
+  if (basic?.[1] !== undefined && basic[2] !== undefined) {
+    const scheme = basic[1];
+    const token = basic[2];
+    sites.push({
+      serverId,
+      sourcePath,
+      location: 'arg',
+      baseVarName:
+        headerName.toLowerCase() === 'authorization' ? 'AUTHORIZATION_TOKEN' : sanitizeVarName(headerName, 'HEADER'),
+      value: token,
+      flagged: true,
+      description,
+      apply: (varName) => {
+        onChange(`${prefix}${headerName}:${leadingSpace}${scheme} \${${varName}}`);
+      },
+    });
+    return true;
+  }
+
   sites.push({
     serverId,
+    sourcePath,
     location: 'arg',
     baseVarName: sanitizeVarName(headerName, 'HEADER'),
     value: headerValue,
     flagged: true,
-    description: `credential in header argument "${headerName}"`,
+    description,
     apply: (varName) => {
       onChange(`${prefix}${headerName}:${leadingSpace}\${${varName}}`);
     },
@@ -376,6 +697,7 @@ function scanEnvAssignmentArg(
   rawAssignment: string,
   prefix: string,
   serverId: string,
+  sourcePath: string,
   sites: ExtractionSite[],
   onChange: (nextArg: string) => void,
 ): boolean {
@@ -384,16 +706,40 @@ function scanEnvAssignmentArg(
   const name = rawAssignment.slice(0, eqIndex);
   const val = rawAssignment.slice(eqIndex + 1);
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return false;
-  if (val === '' || isPureTemplate(val) || collectTemplateVars(val).length > 0) return false;
+  if (val === '' || isTemplateOnly(val, true)) return false;
   if (!SENSITIVE_ENV_KEY_PATTERN.test(name) && !looksLikeKnownToken(val)) return false;
+
+  const baseVarName = sanitizeVarName(name, 'ARG');
+  const description = `credential in argument "${escapeControl(name)}=..."`;
+
+  if (collectTemplateVars(val).length > 0) {
+    return extractMixedValue(
+      val,
+      {
+        serverId,
+        sourcePath,
+        location: 'arg',
+        baseVarName,
+        flagged: true,
+        description,
+        allowAuthScheme: true,
+        allowKeyValueList: true,
+      },
+      sites,
+      (nextVal) => {
+        onChange(`${prefix}${name}=${nextVal}`);
+      },
+    );
+  }
 
   sites.push({
     serverId,
+    sourcePath,
     location: 'arg',
-    baseVarName: sanitizeVarName(name, 'ARG'),
+    baseVarName,
     value: val,
     flagged: true,
-    description: `credential in argument "${name}=..."`,
+    description,
     apply: (varName) => {
       onChange(`${prefix}${name}=\${${varName}}`);
     },
@@ -404,6 +750,7 @@ function scanEnvAssignmentArg(
 function scanArgs(
   args: string[],
   serverId: string,
+  sourcePath: string,
   sites: ExtractionSite[],
   existingVarsByServer: Map<string, Set<string>>,
 ): void {
@@ -421,7 +768,7 @@ function scanArgs(
     if (prev === '-H' || prev === '--header') {
       const idx = i;
       if (
-        scanHeaderArg(rawArg, '', serverId, sites, (next) => {
+        scanHeaderArg(rawArg, '', serverId, sourcePath, sites, (next) => {
           args[idx] = next;
         })
       ) {
@@ -433,7 +780,7 @@ function scanArgs(
     if (prev === '-e' || prev === '--env') {
       const idx = i;
       if (
-        scanEnvAssignmentArg(rawArg, '', serverId, sites, (next) => {
+        scanEnvAssignmentArg(rawArg, '', serverId, sourcePath, sites, (next) => {
           args[idx] = next;
         })
       ) {
@@ -441,7 +788,7 @@ function scanArgs(
       }
     }
 
-    // 3. Value following a credential flag (e.g. `--token <value>`, `--api-key <value>`)
+    // 3. Value following a credential flag (e.g. `--token <value>`, `--github-token <value>`)
     if (prev !== undefined) {
       const prevFlagMatch = /^--([A-Za-z0-9_-]+)$/.exec(prev);
       if (
@@ -449,42 +796,65 @@ function scanArgs(
         isSensitiveFlag(prevFlagMatch[1]) &&
         !rawArg.startsWith('-') &&
         rawArg !== '' &&
-        !isPureTemplate(rawArg) &&
-        !BEARER_TEMPLATE.test(rawArg)
+        !isTemplateOnly(rawArg, true)
       ) {
         const idx = i;
         const flagName = prevFlagMatch[1];
+        const description = `credential passed to --${escapeControl(flagName)}`;
+        if (collectTemplateVars(rawArg).length > 0) {
+          if (
+            extractMixedValue(
+              rawArg,
+              {
+                serverId,
+                sourcePath,
+                location: 'arg',
+                baseVarName: sanitizeVarName(flagName, 'ARG'),
+                flagged: true,
+                description,
+                allowAuthScheme: true,
+                allowKeyValueList: false,
+              },
+              sites,
+              (next) => {
+                args[idx] = next;
+              },
+            )
+          ) {
+            continue;
+          }
+        }
         const bearer = BEARER_LITERAL.exec(rawArg);
-        if (bearer?.[1] !== undefined && bearer[2] !== undefined && collectTemplateVars(bearer[2]).length === 0) {
+        if (bearer?.[1] !== undefined && bearer[2] !== undefined) {
           const scheme = bearer[1];
           const token = bearer[2];
           sites.push({
             serverId,
+            sourcePath,
             location: 'arg',
             baseVarName: sanitizeVarName(flagName, 'ARG'),
             value: token,
             flagged: true,
-            description: `credential passed to --${flagName}`,
+            description,
             apply: (varName) => {
               args[idx] = `${scheme} \${${varName}}`;
             },
           });
           continue;
         }
-        if (collectTemplateVars(rawArg).length === 0) {
-          sites.push({
-            serverId,
-            location: 'arg',
-            baseVarName: sanitizeVarName(flagName, 'ARG'),
-            value: rawArg,
-            flagged: true,
-            description: `credential passed to --${flagName}`,
-            apply: (varName) => {
-              args[idx] = `\${${varName}}`;
-            },
-          });
-          continue;
-        }
+        sites.push({
+          serverId,
+          sourcePath,
+          location: 'arg',
+          baseVarName: sanitizeVarName(flagName, 'ARG'),
+          value: rawArg,
+          flagged: true,
+          description,
+          apply: (varName) => {
+            args[idx] = `\${${varName}}`;
+          },
+        });
+        continue;
       }
     }
 
@@ -498,7 +868,7 @@ function scanArgs(
 
       if (flagName === 'header' || flagPrefix === '-H=') {
         if (
-          scanHeaderArg(flagValue, flagPrefix, serverId, sites, (next) => {
+          scanHeaderArg(flagValue, flagPrefix, serverId, sourcePath, sites, (next) => {
             args[idx] = next;
           })
         ) {
@@ -507,54 +877,73 @@ function scanArgs(
       }
       if (flagName === 'env' || flagPrefix === '-e=') {
         if (
-          scanEnvAssignmentArg(flagValue, flagPrefix, serverId, sites, (next) => {
+          scanEnvAssignmentArg(flagValue, flagPrefix, serverId, sourcePath, sites, (next) => {
             args[idx] = next;
           })
         ) {
           continue;
         }
       }
-      if (
-        isSensitiveFlag(flagName) &&
-        flagValue !== '' &&
-        !isPureTemplate(flagValue) &&
-        !BEARER_TEMPLATE.test(flagValue)
-      ) {
+      if (isSensitiveFlag(flagName) && flagValue !== '' && !isTemplateOnly(flagValue, true)) {
+        const description = `credential in ${escapeControl(flagPrefix)}...`;
+        if (collectTemplateVars(flagValue).length > 0) {
+          if (
+            extractMixedValue(
+              flagValue,
+              {
+                serverId,
+                sourcePath,
+                location: 'arg',
+                baseVarName: sanitizeVarName(flagName, 'ARG'),
+                flagged: true,
+                description,
+                allowAuthScheme: true,
+                allowKeyValueList: false,
+              },
+              sites,
+              (next) => {
+                args[idx] = `${flagPrefix}${next}`;
+              },
+            )
+          ) {
+            continue;
+          }
+        }
         const bearer = BEARER_LITERAL.exec(flagValue);
-        if (bearer?.[1] !== undefined && bearer[2] !== undefined && collectTemplateVars(bearer[2]).length === 0) {
+        if (bearer?.[1] !== undefined && bearer[2] !== undefined) {
           const scheme = bearer[1];
           const token = bearer[2];
           sites.push({
             serverId,
+            sourcePath,
             location: 'arg',
             baseVarName: sanitizeVarName(flagName, 'ARG'),
             value: token,
             flagged: true,
-            description: `credential in ${flagPrefix}...`,
+            description,
             apply: (varName) => {
               args[idx] = `${flagPrefix}${scheme} \${${varName}}`;
             },
           });
           continue;
         }
-        if (collectTemplateVars(flagValue).length === 0) {
-          sites.push({
-            serverId,
-            location: 'arg',
-            baseVarName: sanitizeVarName(flagName, 'ARG'),
-            value: flagValue,
-            flagged: true,
-            description: `credential in ${flagPrefix}...`,
-            apply: (varName) => {
-              args[idx] = `${flagPrefix}\${${varName}}`;
-            },
-          });
-          continue;
-        }
+        sites.push({
+          serverId,
+          sourcePath,
+          location: 'arg',
+          baseVarName: sanitizeVarName(flagName, 'ARG'),
+          value: flagValue,
+          flagged: true,
+          description,
+          apply: (varName) => {
+            args[idx] = `${flagPrefix}\${${varName}}`;
+          },
+        });
+        continue;
       }
       if (
         flagValue.includes('://') &&
-        scanUrlCredentials(flagValue, serverId, 'arg', sites, (nextUrl) => {
+        scanUrlCredentials(flagValue, serverId, sourcePath, 'arg', sites, (nextUrl) => {
           args[idx] = `${flagPrefix}${nextUrl}`;
         })
       ) {
@@ -563,11 +952,12 @@ function scanArgs(
       if (looksLikeKnownToken(flagValue)) {
         sites.push({
           serverId,
+          sourcePath,
           location: 'arg',
           baseVarName: sanitizeVarName(flagName, 'ARG'),
           value: flagValue,
           flagged: true,
-          description: `credential token in ${flagPrefix}...`,
+          description: `credential token in ${escapeControl(flagPrefix)}...`,
           apply: (varName) => {
             args[idx] = `${flagPrefix}\${${varName}}`;
           },
@@ -581,7 +971,7 @@ function scanArgs(
     if (rawArg.includes('://')) {
       const idx = i;
       if (
-        scanUrlCredentials(rawArg, serverId, 'arg', sites, (nextUrl) => {
+        scanUrlCredentials(rawArg, serverId, sourcePath, 'arg', sites, (nextUrl) => {
           args[idx] = nextUrl;
         })
       ) {
@@ -589,7 +979,37 @@ function scanArgs(
       }
     }
 
-    // 6. Standalone `Bearer <token>` or `Basic <base64>`
+    // 6. Standalone `Bearer <token>` or `Basic <credentials>` (pure literal or mixed)
+    if (
+      collectTemplateVars(rawArg).length > 0 &&
+      /^(?:Bearer|Basic)\s+\S/i.test(rawArg) &&
+      !isTemplateOnly(rawArg, true)
+    ) {
+      const idx = i;
+      const isBearer = /^Bearer\s/i.test(rawArg);
+      if (
+        extractMixedValue(
+          rawArg,
+          {
+            serverId,
+            sourcePath,
+            location: 'arg',
+            baseVarName: isBearer ? 'BEARER_TOKEN' : 'BASIC_AUTH',
+            flagged: true,
+            description: isBearer ? 'Bearer token in arguments' : 'Basic auth credential in arguments',
+            allowAuthScheme: true,
+            allowKeyValueList: false,
+          },
+          sites,
+          (next) => {
+            args[idx] = next;
+          },
+        )
+      ) {
+        continue;
+      }
+    }
+
     const standaloneBearer = BEARER_LITERAL.exec(rawArg);
     if (
       standaloneBearer?.[1] !== undefined &&
@@ -601,6 +1021,7 @@ function scanArgs(
       const token = standaloneBearer[2];
       sites.push({
         serverId,
+        sourcePath,
         location: 'arg',
         baseVarName: 'BEARER_TOKEN',
         value: token,
@@ -624,6 +1045,7 @@ function scanArgs(
       const token = standaloneBasic[2];
       sites.push({
         serverId,
+        sourcePath,
         location: 'arg',
         baseVarName: 'BASIC_AUTH',
         value: token,
@@ -640,7 +1062,7 @@ function scanArgs(
     {
       const idx = i;
       if (
-        scanEnvAssignmentArg(rawArg, '', serverId, sites, (next) => {
+        scanEnvAssignmentArg(rawArg, '', serverId, sourcePath, sites, (next) => {
           args[idx] = next;
         })
       ) {
@@ -653,6 +1075,7 @@ function scanArgs(
       const idx = i;
       sites.push({
         serverId,
+        sourcePath,
         location: 'arg',
         baseVarName: 'API_TOKEN',
         value: rawArg,
@@ -692,17 +1115,29 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
         const val = normalizeEnvSyntax(rawVal);
         for (const v of collectTemplateVars(val)) serverVars.add(v);
 
-        if (isPureTemplate(val)) {
+        if (isTemplateOnly(val, false)) {
           env[key] = val;
           continue;
         }
         if (collectTemplateVars(val).length > 0) {
           env[key] = val;
-          if (val.includes('://')) {
-            scanUrlCredentials(val, entry.id, 'url', sites, (nextUrl) => {
-              env[key] = nextUrl;
-            });
-          }
+          extractMixedValue(
+            val,
+            {
+              serverId: entry.id,
+              sourcePath: entry.sourcePath,
+              location: 'env',
+              baseVarName: sanitizeVarName(key, 'ENV'),
+              flagged: false,
+              description: `environment variable "${escapeControl(key)}"`,
+              allowAuthScheme: false,
+              allowKeyValueList: true,
+            },
+            sites,
+            (nextVal) => {
+              env[key] = nextVal;
+            },
+          );
           continue;
         }
 
@@ -710,18 +1145,19 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
         env[key] = val;
         sites.push({
           serverId: entry.id,
+          sourcePath: entry.sourcePath,
           location: 'env',
           baseVarName: sanitizeVarName(key, 'ENV'),
           value: val,
           flagged: false,
-          description: `environment variable "${key}"`,
+          description: `environment variable "${escapeControl(key)}"`,
           apply: (varName) => {
             env[key] = `\${${varName}}`;
           },
         });
       }
 
-      scanArgs(args, entry.id, sites, existingVarsByServer);
+      scanArgs(args, entry.id, entry.sourcePath, sites, existingVarsByServer);
       working.push({
         entry,
         server: {
@@ -738,7 +1174,7 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
       const headers: Record<string, string> = {};
       const httpBox: { url: string } = { url };
 
-      scanUrlCredentials(url, entry.id, 'url', sites, (nextUrl) => {
+      scanUrlCredentials(url, entry.id, entry.sourcePath, 'url', sites, (nextUrl) => {
         httpBox.url = nextUrl;
       });
 
@@ -746,12 +1182,29 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
         const val = normalizeEnvSyntax(rawVal);
         for (const v of collectTemplateVars(val)) serverVars.add(v);
 
-        if (isPureTemplate(val) || BEARER_TEMPLATE.test(val)) {
+        if (isTemplateOnly(val, true)) {
           headers[headerName] = val;
           continue;
         }
         if (collectTemplateVars(val).length > 0) {
           headers[headerName] = val;
+          extractMixedValue(
+            val,
+            {
+              serverId: entry.id,
+              sourcePath: entry.sourcePath,
+              location: 'header',
+              baseVarName: sanitizeVarName(headerName, 'HEADER'),
+              flagged: false,
+              description: `header "${escapeControl(headerName)}"`,
+              allowAuthScheme: true,
+              allowKeyValueList: true,
+            },
+            sites,
+            (nextVal) => {
+              headers[headerName] = nextVal;
+            },
+          );
           continue;
         }
 
@@ -763,11 +1216,12 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
           const token = bearer[2];
           sites.push({
             serverId: entry.id,
+            sourcePath: entry.sourcePath,
             location: 'header',
             baseVarName: 'AUTHORIZATION_TOKEN',
             value: token,
             flagged: false,
-            description: `Authorization header token`,
+            description: 'Authorization header token',
             apply: (varName) => {
               headers[headerName] = `${scheme} \${${varName}}`;
             },
@@ -775,11 +1229,12 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
         } else {
           sites.push({
             serverId: entry.id,
+            sourcePath: entry.sourcePath,
             location: 'header',
             baseVarName: sanitizeVarName(headerName, 'HEADER'),
             value: val,
             flagged: false,
-            description: `header "${headerName}"`,
+            description: `header "${escapeControl(headerName)}"`,
             apply: (varName) => {
               headers[headerName] = `\${${varName}}`;
             },
@@ -801,8 +1256,12 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
     }
   }
 
-  // Pass 2: Resolve variable name collisions across servers (rule 6).
-  // Group sites by baseVarName to check whether different values share a base name.
+  // Pass 2: Resolve variable name collisions across all servers and existing `${VAR}` references.
+  const allExistingVars = new Set<string>();
+  for (const vars of existingVarsByServer.values()) {
+    for (const v of vars) allExistingVars.add(v);
+  }
+
   const byBase = new Map<string, ExtractionSite[]>();
   for (const site of sites) {
     const list = byBase.get(site.baseVarName) ?? [];
@@ -813,21 +1272,13 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
   const baseNeedsPrefix = new Set<string>();
   for (const [baseName, group] of byBase.entries()) {
     const distinctValues = new Set(group.map((site) => site.value));
-    if (distinctValues.size > 1) {
+    if (distinctValues.size > 1 || allExistingVars.has(baseName)) {
       baseNeedsPrefix.add(baseName);
-      continue;
-    }
-    // Also prefix if another server already uses this exact name as an external ${VAR} reference.
-    const groupServers = new Set(group.map((site) => site.serverId));
-    for (const [otherServer, otherVars] of existingVarsByServer.entries()) {
-      if (!groupServers.has(otherServer) && otherVars.has(baseName)) {
-        baseNeedsPrefix.add(baseName);
-        break;
-      }
     }
   }
 
   const assignedValues = new Map<string, string>();
+  const assignedSources = new Map<string, Set<string>>();
   const flagged: FlaggedCredential[] = [];
 
   for (const site of sites) {
@@ -837,12 +1288,18 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
 
     let finalName = candidateBase;
     let suffix = 2;
-    while (assignedValues.has(finalName) && assignedValues.get(finalName) !== site.value) {
+    while (
+      allExistingVars.has(finalName) ||
+      (assignedValues.has(finalName) && assignedValues.get(finalName) !== site.value)
+    ) {
       finalName = `${candidateBase}_${String(suffix)}`;
       suffix += 1;
     }
 
     assignedValues.set(finalName, site.value);
+    const sources = assignedSources.get(finalName) ?? new Set<string>();
+    sources.add(site.sourcePath);
+    assignedSources.set(finalName, sources);
     site.apply(finalName);
 
     if (site.flagged) {
@@ -857,15 +1314,16 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
 
   const extractedVarNames = [...assignedValues.keys()].sort();
   const extractedEnv: Record<string, string> = {};
+  const extractedVarSources: Record<string, readonly string[]> = {};
   for (const name of extractedVarNames) {
     const val = assignedValues.get(name);
     if (val !== undefined) extractedEnv[name] = val;
+    const sources = assignedSources.get(name);
+    if (sources !== undefined) extractedVarSources[name] = [...sources].sort();
   }
 
   const allVars = new Set<string>(extractedVarNames);
-  for (const vars of existingVarsByServer.values()) {
-    for (const v of vars) allVars.add(v);
-  }
+  for (const v of allExistingVars) allVars.add(v);
   const requiredVars = [...allVars].sort();
 
   const servers: ImportedServerEntry[] = working.map((item) => ({
@@ -876,6 +1334,7 @@ export function extractSecrets(entries: readonly ImportedServerEntry[]): SecretE
   return {
     servers,
     extractedEnv,
+    extractedVarSources,
     requiredVars,
     extractedVarNames,
     flagged,

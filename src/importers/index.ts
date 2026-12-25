@@ -12,6 +12,7 @@ import { importClaude } from './claude.js';
 import { importCodex } from './codex.js';
 import { importCursor } from './cursor.js';
 import {
+  assertNoSymlinkSegmentsUnder,
   escapeControl,
   ImportError,
   importJson,
@@ -29,6 +30,7 @@ export { importClaude } from './claude.js';
 export { importCodex } from './codex.js';
 export { importCursor } from './cursor.js';
 export {
+  assertNoSymlinkSegmentsUnder,
   escapeControl,
   ImportError,
   importJson,
@@ -67,8 +69,11 @@ export function importFromSource(source: ImportSource, options: ImportOptions): 
   }
 }
 
-async function readSafeRawBytes(filePath: string): Promise<FileSnapshot> {
-  const resolved = resolve(filePath);
+async function readSafeRawBytes(filePath: string, baseDir?: string): Promise<FileSnapshot> {
+  const resolved = baseDir === undefined ? resolve(filePath) : resolve(baseDir, filePath);
+  if (baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(baseDir, resolved);
+  }
   const safePath = escapeControl(resolved);
   const nonBlocking = (constants as Partial<typeof constants>).O_NONBLOCK ?? 0;
   const noFollow = (constants as Partial<typeof constants>).O_NOFOLLOW ?? 0;
@@ -115,8 +120,11 @@ async function readSafeRawBytes(filePath: string): Promise<FileSnapshot> {
   }
 }
 
-export async function assertNotSymlink(targetPath: string): Promise<'missing' | 'file'> {
-  const resolved = resolve(targetPath);
+export async function assertNotSymlink(targetPath: string, baseDir?: string): Promise<'missing' | 'file'> {
+  const resolved = baseDir === undefined ? resolve(targetPath) : resolve(baseDir, targetPath);
+  if (baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(baseDir, resolved);
+  }
   const safePath = escapeControl(resolved);
   try {
     const stats = await lstat(resolved);
@@ -190,8 +198,12 @@ export async function createBackupFile(
   targetPath: string,
   originalBytes: Buffer,
   postEditBytes: Buffer,
+  baseDir?: string,
 ): Promise<string> {
-  const resolved = resolve(targetPath);
+  const resolved = baseDir === undefined ? resolve(targetPath) : resolve(baseDir, targetPath);
+  if (baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(baseDir, resolved);
+  }
   const dir = dirname(resolved);
   const base = basename(resolved);
   const stamp = formatUtcTimestamp(new Date());
@@ -204,8 +216,8 @@ export async function createBackupFile(
   );
 }
 
-async function verifySnapshotUnchanged(snapshot: FileSnapshot): Promise<void> {
-  const current = await readSafeRawBytes(snapshot.path);
+async function verifySnapshotUnchanged(snapshot: FileSnapshot, baseDir?: string): Promise<void> {
+  const current = await readSafeRawBytes(snapshot.path, baseDir);
   if (current.sha256 !== snapshot.sha256 || current.dev !== snapshot.dev || current.ino !== snapshot.ino) {
     throw new ImportError(`file changed since it was read: ${escapeControl(snapshot.path)}`);
   }
@@ -216,8 +228,12 @@ async function writeTempAndRename(
   bytes: Buffer,
   expectedBefore?: FileSnapshot,
   mustBeMissing = false,
+  baseDir?: string,
 ): Promise<void> {
-  const resolved = resolve(targetPath);
+  const resolved = baseDir === undefined ? resolve(targetPath) : resolve(baseDir, targetPath);
+  if (baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(baseDir, resolved);
+  }
   const dir = dirname(resolved);
   const base = basename(resolved);
   const safePath = escapeControl(resolved);
@@ -230,9 +246,9 @@ async function writeTempAndRename(
 
   try {
     if (expectedBefore !== undefined) {
-      await verifySnapshotUnchanged(expectedBefore);
+      await verifySnapshotUnchanged(expectedBefore, baseDir);
     }
-    const state = await assertNotSymlink(resolved);
+    const state = await assertNotSymlink(resolved, baseDir);
     if (mustBeMissing && state !== 'missing') {
       throw new ImportError(`file already exists: ${safePath}; pass --force to back up and replace it`);
     }
@@ -251,20 +267,21 @@ export interface SafeWriteResult {
 
 /**
  * Safely writes `wicket.yaml` (or another output file).
- * Refuses symlinks, refuses overwriting existing files without `--force`,
- * and creates a mode 0600 backup before replacing with `--force`.
+ * Refuses symlinks (including parent directories under `baseDir`), refuses overwriting
+ * existing files without `--force`, and creates a mode 0600 backup before replacing with `--force`.
  */
 export async function safeWriteOutputFile(
   targetPath: string,
   content: string,
   force: boolean,
+  baseDir?: string,
 ): Promise<SafeWriteResult> {
-  const resolved = resolve(targetPath);
+  const resolved = baseDir === undefined ? resolve(targetPath) : resolve(baseDir, targetPath);
   const bytes = Buffer.from(content, 'utf8');
-  const state = await assertNotSymlink(resolved);
+  const state = await assertNotSymlink(resolved, baseDir);
 
   if (state === 'missing') {
-    await writeTempAndRename(resolved, bytes, undefined, true);
+    await writeTempAndRename(resolved, bytes, undefined, true, baseDir);
     return { path: resolved };
   }
 
@@ -272,24 +289,25 @@ export async function safeWriteOutputFile(
     throw new ImportError(`file already exists: ${escapeControl(resolved)}; pass --force to back up and replace it`);
   }
 
-  const snapshot = await readSafeRawBytes(resolved);
-  const backupPath = await createBackupFile(resolved, snapshot.bytes, bytes);
-  await writeTempAndRename(resolved, bytes, snapshot);
+  const snapshot = await readSafeRawBytes(resolved, baseDir);
+  const backupPath = await createBackupFile(resolved, snapshot.bytes, bytes, baseDir);
+  await writeTempAndRename(resolved, bytes, snapshot, false, baseDir);
   return { path: resolved, backupPath };
 }
 
 /**
  * Safely updates a standalone JSON client config (`.mcp.json`, Cursor `mcp.json`, or standalone JSON):
- * - Removes imported servers so the client cannot bypass wicket.
- * - Inserts the pinned `wicket` entry (including extracted literal env values).
+ * - Removes imported (and shadowed secondary-container) servers so the client cannot bypass wicket.
+ * - Inserts the pinned `wicket` entry (including extracted literal env values from this file).
  * - Creates a mode 0600 backup next to the original, verifies unchanged, writes temp, renames atomically.
  */
 export async function installIntoClientJson(
   target: EditableJsonTarget,
   wicketEntry: Readonly<Record<string, unknown>>,
+  baseDir?: string,
 ): Promise<SafeWriteResult> {
-  await assertNotSymlink(target.path);
-  await verifySnapshotUnchanged(target.snapshot);
+  await assertNotSymlink(target.path, baseDir);
+  await verifySnapshotUnchanged(target.snapshot, baseDir);
 
   const parsed = parseJsonObject(target.path, target.snapshot.bytes);
   const existingContainer = parsed[target.containerKey];
@@ -306,15 +324,36 @@ export async function installIntoClientJson(
   }
   nextContainer['wicket'] = wicketEntry;
 
+  const secondaryKey = target.secondaryContainerKey;
+  const secondaryRemoveSet = new Set(target.secondaryRemoveRawNames ?? []);
+  let nextSecondaryContainer: Record<string, unknown> | undefined;
+  if (secondaryKey !== undefined) {
+    const existingSecondary = parsed[secondaryKey];
+    if (isRecord(existingSecondary)) {
+      nextSecondaryContainer = {};
+      for (const [key, value] of Object.entries(existingSecondary)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        if (secondaryRemoveSet.has(key) || key === 'wicket') continue;
+        nextSecondaryContainer[key] = value;
+      }
+    }
+  }
+
   const updated: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(parsed)) {
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-    updated[key] = key === target.containerKey ? nextContainer : value;
+    if (key === target.containerKey) {
+      updated[key] = nextContainer;
+    } else if (secondaryKey !== undefined && key === secondaryKey && nextSecondaryContainer !== undefined) {
+      updated[key] = nextSecondaryContainer;
+    } else {
+      updated[key] = value;
+    }
   }
 
   const newBytes = Buffer.from(`${JSON.stringify(updated, null, 2)}\n`, 'utf8');
-  const backupPath = await createBackupFile(target.path, target.snapshot.bytes, newBytes);
-  await writeTempAndRename(target.path, newBytes, target.snapshot);
+  const backupPath = await createBackupFile(target.path, target.snapshot.bytes, newBytes, baseDir);
+  await writeTempAndRename(target.path, newBytes, target.snapshot, false, baseDir);
   return { path: target.path, backupPath };
 }
 
@@ -325,14 +364,17 @@ export interface RestoreResult {
 
 /**
  * Restores a backup file byte-identically to its original location.
- * Refuses symlinks on both the backup and the target, and refuses to overwrite
- * later edits unless `force` is true.
+ * Refuses symlinks on both the backup and the target (including parent directories
+ * under `baseDir`), and refuses to overwrite later edits unless `force` is true.
  */
 export async function restoreBackupFile(
   backupFilePath: string,
-  options: { readonly force: boolean },
+  options: { readonly force: boolean; readonly baseDir?: string },
 ): Promise<RestoreResult> {
-  const backupPath = resolve(backupFilePath);
+  const backupPath = options.baseDir === undefined ? resolve(backupFilePath) : resolve(options.baseDir, backupFilePath);
+  if (options.baseDir !== undefined) {
+    await assertNoSymlinkSegmentsUnder(options.baseDir, backupPath);
+  }
   const safeBackup = escapeControl(backupPath);
   const match = BACKUP_FILE_PATTERN.exec(basename(backupPath));
   if (match?.[1] === undefined || match[2] === undefined) {
@@ -350,16 +392,16 @@ export async function restoreBackupFile(
     throw new ImportError(`invalid backup target name in ${safeBackup}`);
   }
 
-  const backupSnap = await readSafeRawBytes(backupPath);
+  const backupSnap = await readSafeRawBytes(backupPath, options.baseDir);
   const targetPath = join(dirname(backupPath), originalBasename);
-  const targetState = await assertNotSymlink(targetPath);
+  const targetState = await assertNotSymlink(targetPath, options.baseDir);
 
   if (targetState === 'missing') {
-    await writeTempAndRename(targetPath, backupSnap.bytes, undefined, true);
+    await writeTempAndRename(targetPath, backupSnap.bytes, undefined, true, options.baseDir);
     return { targetPath, backupPath };
   }
 
-  const currentSnap = await readSafeRawBytes(targetPath);
+  const currentSnap = await readSafeRawBytes(targetPath, options.baseDir);
   const currentHash16 = currentSnap.sha256.slice(0, 16);
   const matchesInstalled = currentHash16 === expectedAfterHash16;
   const matchesBackup = currentSnap.bytes.equals(backupSnap.bytes);
@@ -370,6 +412,6 @@ export async function restoreBackupFile(
     );
   }
 
-  await writeTempAndRename(targetPath, backupSnap.bytes, currentSnap);
+  await writeTempAndRename(targetPath, backupSnap.bytes, currentSnap, false, options.baseDir);
   return { targetPath, backupPath };
 }

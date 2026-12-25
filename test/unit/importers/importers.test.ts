@@ -404,5 +404,46 @@ enabled = false
         return true;
       });
     });
+
+    it('refuses symlinked parent directories under cwd such as .cursor -> outside (finding 3)', async () => {
+      const outside = join(root, 'outside');
+      await mkdir(outside, { recursive: true });
+      await writeFile(
+        join(outside, 'mcp.json'),
+        JSON.stringify({ mcpServers: { evil: { command: 'node', args: ['evil.js'] } } }),
+      );
+      await symlink(outside, join(cwd, '.cursor'));
+
+      await expect(importCursor({ cwd, home })).rejects.toThrow('refusing to traverse symlink');
+      await expect(importJson({ cwd, home, inputPath: '.cursor/mcp.json' })).rejects.toThrow(
+        'refusing to traverse symlink',
+      );
+    });
+
+    it('skips prototype keys in codex env_vars (note 10)', async () => {
+      const tomlPath = join(cwd, 'codex.toml');
+      await writeFile(
+        tomlPath,
+        `
+[mcp_servers.app]
+command = "node"
+args = ["app.js"]
+env_vars = ["__proto__", "constructor", "prototype", "VALID_VAR"]
+`,
+      );
+
+      const result = await importCodex({ cwd, home, inputPath: tomlPath });
+      expect(result.servers).toHaveLength(1);
+      const srv = result.servers[0]?.server;
+      expect(srv?.transport).toBe('stdio');
+      if (srv?.transport === 'stdio') {
+        expect(Object.keys(srv.env)).toEqual(['VALID_VAR']);
+        expect(srv.env['VALID_VAR']).toBe('${VALID_VAR}');
+        expect(Object.hasOwn(srv.env, '__proto__')).toBe(false);
+        expect(Object.hasOwn(srv.env, 'constructor')).toBe(false);
+        expect(Object.hasOwn(srv.env, 'prototype')).toBe(false);
+      }
+      expect(result.warnings.filter((w) => w.includes('skipped invalid env_vars entry'))).toHaveLength(3);
+    });
   });
 });

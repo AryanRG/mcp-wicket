@@ -304,4 +304,253 @@ describe('extractSecrets', () => {
     expect(result.servers[1]?.server).toMatchObject({ env: { TOKEN: '${TWO_TOKEN}' } });
     expect(result.extractedEnv).toEqual({ TWO_TOKEN: literal });
   });
+
+  it('tracks originating sourcePath per extracted variable (finding 1)', () => {
+    const projectSecret = fakeSecret('proj', 'one');
+    const userSecret = fakeSecret('user', 'two');
+    const sharedSecret = fakeSecret('shared', 'three');
+
+    const result = extractSecrets([
+      {
+        rawName: 'proj-srv',
+        id: 'proj-srv',
+        sourcePath: '/repo/.mcp.json',
+        scope: 'project',
+        server: {
+          transport: 'stdio',
+          command: 'node',
+          args: ['a.js'],
+          env: { PROJ_KEY: projectSecret, SHARED_KEY: sharedSecret },
+        },
+      },
+      {
+        rawName: 'user-srv',
+        id: 'user-srv',
+        sourcePath: '/home/u/.claude.json',
+        scope: 'user',
+        server: {
+          transport: 'stdio',
+          command: 'node',
+          args: ['b.js'],
+          env: { USER_KEY: userSecret, SHARED_KEY: sharedSecret },
+        },
+      },
+    ]);
+
+    expect(result.extractedVarSources).toEqual({
+      PROJ_KEY: ['/repo/.mcp.json'],
+      SHARED_KEY: ['/home/u/.claude.json', '/repo/.mcp.json'],
+      USER_KEY: ['/home/u/.claude.json'],
+    });
+  });
+
+  it('extracts literal segments from mixed literal + template headers, env, URLs, and args while keeping template-only separators (finding 2)', () => {
+    const basicPass = fakeSecret('basic', 'pwd');
+    const keyPrefix = ['sec', 'prefix', '7788', ''].join('_');
+    const cookieVal = fakeSecret('sess', 'cookie');
+    const dsnPass = fakeSecret('dsn', 'pwd');
+    const urlPassPart = ['up', 'part', '3344', ''].join('_');
+    const queryPart = ['qp', 'part', '5566', ''].join('_');
+    const argPart = ['ap', 'part', '9900', ''].join('_');
+
+    const result = extractSecrets([
+      entry('api', {
+        transport: 'http',
+        url: `https://alice:${urlPassPart}\${ENV}@mcp.example.com/v1?api_key=${queryPart}\${ENV}`,
+        headers: {
+          Authorization: `Basic \${USER}:${basicPass}`,
+          'X-Api-Key': `${keyPrefix}\${ENV}`,
+          Cookie: `session=${cookieVal}; region=\${REGION}`,
+          'X-Template-Pair': 'Basic ${USER}:${PASS}',
+        },
+        hasOAuthSettings: false,
+      }),
+      entry('db', {
+        transport: 'stdio',
+        command: 'node',
+        args: ['db.js', '--token', `${argPart}\${ENV}`],
+        env: {
+          DSN: `Host=\${HOST};Password=${dsnPass}`,
+          ONLY_TEMPLATE_PAIR: '${HOST}:${PORT}',
+        },
+      }),
+    ]);
+
+    const serialized = JSON.stringify(result.servers);
+    for (const secret of [basicPass, keyPrefix, cookieVal, dsnPass, urlPassPart, queryPart, argPart]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    expect(result.servers[0]?.server).toEqual({
+      transport: 'http',
+      url: 'https://alice:${URL_PASSWORD}${ENV}@mcp.example.com/v1?api_key=${API_KEY}${ENV}',
+      headers: {
+        Authorization: 'Basic ${USER}:${AUTHORIZATION}',
+        'X-Api-Key': '${X_API_KEY}${ENV}',
+        Cookie: 'session=${COOKIE_SESSION}; region=${REGION}',
+        'X-Template-Pair': 'Basic ${USER}:${PASS}',
+      },
+      hasOAuthSettings: false,
+    });
+    expect(result.servers[1]?.server).toEqual({
+      transport: 'stdio',
+      command: 'node',
+      args: ['db.js', '--token', '${TOKEN}${ENV}'],
+      env: {
+        DSN: 'Host=${HOST};Password=${DSN_PASSWORD}',
+        ONLY_TEMPLATE_PAIR: '${HOST}:${PORT}',
+      },
+    });
+    expect(result.extractedEnv).toEqual({
+      API_KEY: queryPart,
+      AUTHORIZATION: basicPass,
+      COOKIE_SESSION: cookieVal,
+      DSN_PASSWORD: dsnPass,
+      TOKEN: argPart,
+      URL_PASSWORD: urlPassPart,
+      X_API_KEY: keyPrefix,
+    });
+  });
+
+  it('avoids variable name collisions against same-server and prefixed existing ${VAR} references (finding 4)', () => {
+    const litSame = fakeSecret('same', 'srv');
+    const litPrefixed = fakeSecret('pref', 'collide');
+    const litOther = fakeSecret('other', 'val');
+
+    const sameServer = extractSecrets([
+      entry('app', {
+        transport: 'stdio',
+        command: 'node',
+        args: ['app.js', '--auth', '${TOKEN}'],
+        env: { TOKEN: litSame },
+      }),
+    ]);
+    expect(sameServer.servers[0]?.server).toMatchObject({
+      args: ['app.js', '--auth', '${TOKEN}'],
+      env: { TOKEN: '${APP_TOKEN}' },
+    });
+    expect(sameServer.extractedEnv).toEqual({ APP_TOKEN: litSame });
+
+    const prefixedCollision = extractSecrets([
+      entry('a', {
+        transport: 'stdio',
+        command: 'node',
+        args: ['a.js', '--existing', '${A_TOKEN}'],
+        env: { TOKEN: litPrefixed },
+      }),
+      entry('b', {
+        transport: 'stdio',
+        command: 'node',
+        args: ['b.js'],
+        env: { TOKEN: litOther },
+      }),
+    ]);
+    expect(prefixedCollision.servers[0]?.server).toMatchObject({
+      args: ['a.js', '--existing', '${A_TOKEN}'],
+      env: { TOKEN: '${A_TOKEN_2}' },
+    });
+    expect(prefixedCollision.servers[1]?.server).toMatchObject({
+      env: { TOKEN: '${B_TOKEN}' },
+    });
+    expect(prefixedCollision.extractedEnv).toEqual({
+      A_TOKEN_2: litPrefixed,
+      B_TOKEN: litOther,
+    });
+  });
+
+  it('detects suffixed credential CLI flags, suffixed URL query keys, and Bearer/Basic in custom header args (finding 5)', () => {
+    const ghTok = fakeSecret('gh', 'flag');
+    const dbPwd = fakeSecret('db', 'flag');
+    const oaiKey = fakeSecret('oai', 'flag');
+    const slackTok = fakeSecret('slk', 'flag');
+    const qGhTok = fakeSecret('qgh', 'url');
+    const qDbPwd = fakeSecret('qdb', 'url');
+    const customBearer = fakeSecret('cb', 'hdr');
+    const customBasic = Buffer.from(['user', 'pass', '1234'].join(':')).toString('base64');
+
+    const result = extractSecrets([
+      entry('tools', {
+        transport: 'stdio',
+        command: 'npx',
+        args: [
+          '-y',
+          'tool@1.0.0',
+          '--github-token',
+          ghTok,
+          `--db-password=${dbPwd}`,
+          '--openai-api-key',
+          oaiKey,
+          `--slack-token=${slackTok}`,
+          '-H',
+          `X-Custom-Auth: Bearer ${customBearer}`,
+          '-H',
+          `X-Custom-Basic: Basic ${customBasic}`,
+          '--port',
+          '8080',
+        ],
+        env: {},
+      }),
+      entry('remote', {
+        transport: 'http',
+        url: `https://mcp.example.com/api?github_token=${qGhTok}&db_password=${qDbPwd}&mode=read`,
+        headers: {},
+        hasOAuthSettings: false,
+      }),
+    ]);
+
+    const serialized = JSON.stringify(result.servers);
+    for (const secret of [ghTok, dbPwd, oaiKey, slackTok, qGhTok, qDbPwd, customBearer, customBasic]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    expect(result.servers[0]?.server).toMatchObject({
+      args: [
+        '-y',
+        'tool@1.0.0',
+        '--github-token',
+        '${TOOLS_GITHUB_TOKEN}',
+        '--db-password=${TOOLS_DB_PASSWORD}',
+        '--openai-api-key',
+        '${OPENAI_API_KEY}',
+        '--slack-token=${SLACK_TOKEN}',
+        '-H',
+        'X-Custom-Auth: Bearer ${X_CUSTOM_AUTH}',
+        '-H',
+        'X-Custom-Basic: Basic ${X_CUSTOM_BASIC}',
+        '--port',
+        '8080',
+      ],
+    });
+    expect(result.servers[1]?.server).toMatchObject({
+      url: 'https://mcp.example.com/api?github_token=${REMOTE_GITHUB_TOKEN}&db_password=${REMOTE_DB_PASSWORD}&mode=read',
+    });
+  });
+
+  it('escapes ANSI control characters in flagged credential descriptions (finding 7)', () => {
+    const queryTok = fakeSecret('ansi', 'q');
+    const hdrTok = fakeSecret('ansi', 'h');
+    const ansiQueryKey = `\u001b[31mgithub_token`;
+    const ansiHeader = `X-\u001b[31mCustom-Auth`;
+
+    const result = extractSecrets([
+      entry('ansi', {
+        transport: 'http',
+        url: `https://mcp.example.com/api?${ansiQueryKey}=${queryTok}`,
+        headers: {},
+        hasOAuthSettings: false,
+      }),
+      entry('hdr', {
+        transport: 'stdio',
+        command: 'node',
+        args: ['srv.js', '-H', `${ansiHeader}: Bearer ${hdrTok}`],
+        env: {},
+      }),
+    ]);
+
+    expect(result.flagged).toHaveLength(2);
+    for (const item of result.flagged) {
+      expect(item.description).not.toContain('\u001b');
+      expect(item.description).toContain('\\u{1b}');
+    }
+  });
 });

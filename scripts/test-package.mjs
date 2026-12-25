@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const STUBS = ['serve', 'init', 'lock', 'test', 'budget', 'audit'];
+const STUBS = ['serve', 'lock', 'test', 'budget', 'audit'];
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const failures = [];
@@ -88,6 +88,34 @@ try {
       `exit ${String(result.status)}`,
     );
   }
+
+  const initUsage = cli(['init']);
+  check(
+    'init with no flags exits 2 with usage error',
+    initUsage.status === 2 && initUsage.stderr.includes('mcp-wicket init:') && initUsage.stdout.length === 0,
+    `exit ${String(initUsage.status)}`,
+  );
+
+  const sampleSecret = ['pkg', 'smoke', 'secret', '7f3e2d1c'].join('_');
+  const sampleJson = join(projectDir, 'sample-mcp.json');
+  writeFileSync(
+    sampleJson,
+    JSON.stringify({
+      mcpServers: {
+        demo: { command: 'node', args: ['demo.js'], env: { DEMO_KEY: sampleSecret } },
+      },
+    }),
+  );
+  const initDryRun = cli(['init', '--from', 'json', '--input', sampleJson]);
+  check(
+    'init --from json --input <file> exits 0, emits YAML, and strips literal secrets',
+    initDryRun.status === 0 &&
+      initDryRun.stdout.includes('version: 1') &&
+      initDryRun.stdout.includes('${DEMO_KEY}') &&
+      !initDryRun.stdout.includes(sampleSecret) &&
+      !initDryRun.stderr.includes(sampleSecret),
+    `exit ${String(initDryRun.status)}`,
+  );
 
   const serve = cli(['serve']);
   check('serve writes zero bytes to stdout', serve.stdout.length === 0, `${serve.stdout.length} bytes on stdout`);

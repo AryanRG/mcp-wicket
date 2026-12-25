@@ -217,7 +217,7 @@ export async function runInit(
       return 2;
     }
     try {
-      const restored = await restoreBackupFile(resolve(cwd, restoreOpt), { force: forceOpt });
+      const restored = await restoreBackupFile(resolve(cwd, restoreOpt), { force: forceOpt, baseDir: cwd });
       io.stderr(`restored ${escapeControl(restored.targetPath)} from ${escapeControl(restored.backupPath)}\n`);
       return 0;
     } catch (error) {
@@ -287,7 +287,7 @@ export async function runInit(
 
   for (const item of extracted.flagged) {
     io.stderr(
-      `warning: extracted ${item.description} from servers.${item.serverId}.${item.location} into \${${item.varName}}\n`,
+      `warning: extracted ${escapeControl(item.description)} from servers.${escapeControl(item.serverId)}.${item.location} into \${${escapeControl(item.varName)}}\n`,
     );
   }
 
@@ -319,6 +319,39 @@ export async function runInit(
 
   const finalYaml = `${renderedYaml}${buildCommentedRuleExamples(extracted.servers)}`;
 
+  const outputRaw = typeof outputOpt === 'string' && outputOpt !== '' ? outputOpt : 'wicket.yaml';
+  const resolvedOutput = resolve(cwd, outputRaw);
+  const shouldInstall = installOpt;
+  const shouldWrite = shouldInstall || writeOpt;
+
+  if (shouldWrite) {
+    // Pre-flight checks before emitting notes or modifying any file.
+    try {
+      if (shouldInstall && imported.editableTarget !== undefined && resolvedOutput === imported.editableTarget.path) {
+        io.stderr(
+          `mcp-wicket init: output path ${escapeControl(resolvedOutput)} cannot be the same as the client config file\n`,
+        );
+        return 2;
+      }
+      const outState = await assertNotSymlink(resolvedOutput, cwd);
+      if (outState === 'file' && !forceOpt) {
+        io.stderr(
+          `mcp-wicket init: file already exists: ${escapeControl(resolvedOutput)}; pass --force to back up and replace it\n`,
+        );
+        return 2;
+      }
+      if (shouldInstall && imported.editableTarget !== undefined) {
+        await assertNotSymlink(imported.editableTarget.path, cwd);
+      }
+    } catch (error) {
+      if (error instanceof ImportError) {
+        io.stderr(`mcp-wicket init: ${error.message}\n`);
+        return 2;
+      }
+      throw error;
+    }
+  }
+
   // Emit conditional notes to stderr (design 4.4).
   if (surfaceMode === 'direct') {
     io.stderr(NOTE_DIRECT_SURFACE);
@@ -332,11 +365,6 @@ export async function runInit(
     }
   }
 
-  const outputRaw = typeof outputOpt === 'string' && outputOpt !== '' ? outputOpt : 'wicket.yaml';
-  const resolvedOutput = resolve(cwd, outputRaw);
-  const shouldInstall = installOpt;
-  const shouldWrite = shouldInstall || writeOpt;
-
   if (!shouldWrite) {
     io.stdout(finalYaml);
     printVariableNames(io, extracted.requiredVars);
@@ -346,28 +374,8 @@ export async function runInit(
     return 0;
   }
 
-  // Pre-flight checks before modifying any file.
   try {
-    const outState = await assertNotSymlink(resolvedOutput);
-    if (outState === 'file' && !forceOpt) {
-      io.stderr(
-        `mcp-wicket init: file already exists: ${escapeControl(resolvedOutput)}; pass --force to back up and replace it\n`,
-      );
-      return 2;
-    }
-    if (shouldInstall && imported.editableTarget !== undefined) {
-      await assertNotSymlink(imported.editableTarget.path);
-    }
-  } catch (error) {
-    if (error instanceof ImportError) {
-      io.stderr(`mcp-wicket init: ${error.message}\n`);
-      return 2;
-    }
-    throw error;
-  }
-
-  try {
-    const writeResult = await safeWriteOutputFile(resolvedOutput, finalYaml, forceOpt);
+    const writeResult = await safeWriteOutputFile(resolvedOutput, finalYaml, forceOpt, cwd);
     if (writeResult.backupPath !== undefined) {
       io.stderr(`backup: ${escapeControl(writeResult.backupPath)}\n`);
     }
@@ -386,14 +394,22 @@ export async function runInit(
   }
 
   if (imported.editableTarget !== undefined) {
+    const targetPath = imported.editableTarget.path;
+    const targetEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(extracted.extractedEnv)) {
+      const sources = extracted.extractedVarSources[name];
+      if (sources !== undefined && sources.includes(targetPath)) {
+        targetEnv[name] = value;
+      }
+    }
     const wicketEntry: Record<string, unknown> = {
       command: 'npx',
       args: ['-y', `mcp-wicket@${VERSION}`, 'serve', '--config', resolvedOutput],
-      ...(Object.keys(extracted.extractedEnv).length > 0 ? { env: extracted.extractedEnv } : {}),
+      ...(Object.keys(targetEnv).length > 0 ? { env: targetEnv } : {}),
     };
 
     try {
-      const installed = await installIntoClientJson(imported.editableTarget, wicketEntry);
+      const installed = await installIntoClientJson(imported.editableTarget, wicketEntry, cwd);
       if (installed.backupPath !== undefined) {
         io.stderr(`backup: ${escapeControl(installed.backupPath)}\n`);
       }
@@ -409,7 +425,7 @@ export async function runInit(
       throw error;
     }
 
-    const externalOnlyVars = extracted.requiredVars.filter((name) => !Object.hasOwn(extracted.extractedEnv, name));
+    const externalOnlyVars = extracted.requiredVars.filter((name) => !Object.hasOwn(targetEnv, name));
     printVariableNames(io, externalOnlyVars);
 
     if (imported.otherScopeServers.length > 0) {

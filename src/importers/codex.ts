@@ -186,6 +186,10 @@ function parseCodexServer(
         warnings.push(`server "${safeName}": skipped invalid env_vars entry`);
         continue;
       }
+      if (entry === '__proto__' || entry === 'constructor' || entry === 'prototype') {
+        warnings.push(`server "${safeName}": skipped invalid env_vars entry`);
+        continue;
+      }
       if (!Object.hasOwn(env, entry)) {
         env[entry] = `\${${entry}}`;
       }
@@ -207,7 +211,9 @@ export async function importCodex(options: ImportOptions): Promise<ImportResult>
     options.inputPath !== undefined ? resolve(cwd, options.inputPath) : join(home, '.codex', 'config.toml');
 
   const snapshot =
-    options.inputPath !== undefined ? await readSafeInputFile(targetPath) : await readOptionalInputFile(targetPath);
+    options.inputPath !== undefined
+      ? await readSafeInputFile(targetPath, cwd)
+      : await readOptionalInputFile(targetPath);
 
   if (snapshot === undefined) {
     return {

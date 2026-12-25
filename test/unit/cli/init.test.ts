@@ -475,5 +475,182 @@ describe('mcp-wicket init', () => {
         ).rejects.toThrow('file changed since it was read');
       }
     });
+
+    it('never copies ~/.claude.json secrets into repo-local .mcp.json on --install and prints their names on stderr (finding 1)', async () => {
+      const projectSecret = fakeSecret('proj_only');
+      const personalSecret = fakeSecret('personal_home');
+
+      const mcpJsonPath = join(cwd, '.mcp.json');
+      await writeFile(
+        mcpJsonPath,
+        JSON.stringify({
+          mcpServers: {
+            proj: { command: 'node', args: ['proj.js'], env: { PROJ_SECRET: projectSecret } },
+          },
+        }),
+      );
+      await writeFile(
+        join(home, '.claude.json'),
+        JSON.stringify({
+          numStartups: 3,
+          mcpServers: {
+            personal: { command: 'node', args: ['personal.js'], env: { PERSONAL_TOKEN: personalSecret } },
+          },
+        }),
+      );
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'claude', install: true }, io, { cwd, home })).toBe(0);
+
+      const updatedRaw = await readFile(mcpJsonPath, 'utf8');
+      expect(updatedRaw).not.toContain(personalSecret);
+      const updated = JSON.parse(updatedRaw) as {
+        mcpServers: Record<string, { env?: Record<string, string> }>;
+      };
+      expect(updated.mcpServers['wicket']?.env).toEqual({ PROJ_SECRET: projectSecret });
+
+      const stderr = io.err.join('');
+      expect(stderr).toContain('PERSONAL_TOKEN');
+      expect(stderr).not.toContain(personalSecret);
+      expect(stderr).not.toContain(projectSecret);
+      expect(io.out.join('')).not.toContain(personalSecret);
+    });
+
+    it('refuses symlinked parent directories (.cursor -> outside, --output linkdir/wicket.yaml, --restore linkdir/...) (finding 3)', async () => {
+      const outside = join(root, 'outside');
+      await mkdir(outside, { recursive: true });
+      const outsideMcp = join(outside, 'mcp.json');
+      const outsideContent = JSON.stringify({ mcpServers: { ext: { command: 'node', args: ['ext.js'] } } });
+      await writeFile(outsideMcp, outsideContent);
+      await symlink(outside, join(cwd, '.cursor'));
+
+      // Refused on cursor read and --install.
+      const ioCursorRead = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'cursor' }, ioCursorRead, { cwd, home })).toBe(2);
+      expect(ioCursorRead.err.join('')).toContain('symlink');
+
+      const ioCursorInstall = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'cursor', install: true }, ioCursorInstall, { cwd, home })).toBe(2);
+      expect(ioCursorInstall.err.join('')).toContain('symlink');
+      expect(await readFile(outsideMcp, 'utf8')).toBe(outsideContent);
+
+      // Refused on --write to --output linkdir/wicket.yaml.
+      await writeFile(
+        join(cwd, '.mcp.json'),
+        JSON.stringify({ mcpServers: { local: { command: 'node', args: ['a.js'] } } }),
+      );
+      const linkOut = join(root, 'outside-out');
+      await mkdir(linkOut, { recursive: true });
+      await symlink(linkOut, join(cwd, 'linkdir'));
+
+      const ioWriteLinkDir = fakeCommandIo({ HOME: home });
+      expect(
+        await runInit({ from: 'claude', write: true, output: 'linkdir/wicket.yaml' }, ioWriteLinkDir, { cwd, home }),
+      ).toBe(2);
+      expect(ioWriteLinkDir.err.join('')).toContain('symlink');
+      expect(await readdir(linkOut)).toEqual([]);
+
+      // Refused on --restore through symlinked parent dir under cwd.
+      const fakeBackupName = '.mcp.json.wicket-backup-20260101T000000Z-0123456789abcdef-deadbeef';
+      await writeFile(join(linkOut, fakeBackupName), '{}');
+      const ioRestoreLinkDir = fakeCommandIo({ HOME: home });
+      expect(
+        await runInit({ restore: `linkdir/${fakeBackupName}`, force: true }, ioRestoreLinkDir, { cwd, home }),
+      ).toBe(2);
+      expect(ioRestoreLinkDir.err.join('')).toContain('symlink');
+    });
+
+    it('removes imported and shadowed servers from both mcpServers and servers on --from json --install (finding 6)', async () => {
+      const bothPath = join(cwd, 'both.json');
+      const secretA = fakeSecret('both_a');
+      const secretB = fakeSecret('both_b');
+      await writeFile(
+        bothPath,
+        JSON.stringify({
+          mcpServers: {
+            dup: { command: 'node', args: ['a.js'], env: { TOK_A: secretA } },
+            onlyMcp: { command: 'node', args: ['only.js'] },
+          },
+          servers: {
+            dup: { command: 'node', args: ['shadowed.js'] },
+            extra: { command: 'node', args: ['extra.js'], env: { TOK_B: secretB } },
+          },
+        }),
+      );
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'json', input: bothPath, install: true }, io, { cwd, home })).toBe(0);
+
+      const updated = JSON.parse(await readFile(bothPath, 'utf8')) as {
+        mcpServers: Record<string, unknown>;
+        servers: Record<string, unknown>;
+      };
+      expect(Object.keys(updated.mcpServers)).toEqual(['wicket']);
+      expect(Object.keys(updated.servers)).toEqual([]);
+    });
+
+    it('escapes ANSI escape sequences in query keys and header names on stderr (finding 7)', async () => {
+      const tok1 = fakeSecret('esc_q');
+      const tok2 = fakeSecret('esc_h');
+      const inputPath = join(cwd, 'ansi.json');
+      await writeFile(
+        inputPath,
+        JSON.stringify({
+          mcpServers: {
+            web: {
+              type: 'http',
+              url: `https://mcp.example.com/api?\u001b[31mgithub_token=${tok1}`,
+            },
+            cli: {
+              command: 'node',
+              args: ['srv.js', '-H', `X-\u001b[31mAuth: Bearer ${tok2}`],
+            },
+          },
+        }),
+      );
+
+      const io = fakeCommandIo({ HOME: home });
+      const exit = await runInit({ from: 'json', input: inputPath }, io, { cwd, home });
+      // ConfigLoader rejects control characters in the HTTP URL, but flagged warnings are emitted before render.
+      expect(exit).toBe(2);
+
+      const stderr = io.err.join('');
+      expect(stderr).not.toContain('\u001b');
+      expect(stderr).toContain('URL query parameter "\\u{1b}[31mgithub_token"');
+      expect(stderr).toContain('credential in header argument "X-\\u{1b}[31mAuth"');
+      expect(stderr).not.toContain(tok1);
+      expect(stderr).not.toContain(tok2);
+    });
+
+    it('rejects --output aliasing client config target on --install --force without touching client config (note 9)', async () => {
+      const mcpJsonPath = join(cwd, '.mcp.json');
+      const original = Buffer.from(
+        JSON.stringify({ mcpServers: { local: { command: 'node', args: ['a.js'] } } }),
+        'utf8',
+      );
+      await writeFile(mcpJsonPath, original);
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(
+        await runInit({ from: 'claude', install: true, force: true, output: '.mcp.json' }, io, { cwd, home }),
+      ).toBe(2);
+      expect(io.err.join('')).toContain('cannot be the same as the client config file');
+      expect(await readFile(mcpJsonPath)).toEqual(original);
+    });
+
+    it('runs pre-flight checks before emitting conditional notes on failing --write runs (note 11)', async () => {
+      await writeFile(
+        join(cwd, '.mcp.json'),
+        JSON.stringify({ mcpServers: { local: { command: 'node', args: ['a.js'] } } }),
+      );
+      await writeFile(join(cwd, 'wicket.yaml'), 'version: 1\n');
+
+      const io = fakeCommandIo({ HOME: home });
+      expect(await runInit({ from: 'claude', write: true }, io, { cwd, home })).toBe(2);
+      const stderr = io.err.join('');
+      expect(stderr).toContain('file already exists');
+      expect(stderr).not.toContain('mcp-wicket budget');
+      expect(stderr).not.toContain('MCP form elicitation');
+    });
   });
 });

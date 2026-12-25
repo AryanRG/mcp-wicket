@@ -31,7 +31,7 @@ export async function importCursor(options: ImportOptions): Promise<ImportResult
 
   if (options.inputPath !== undefined) {
     const resolved = resolve(cwd, options.inputPath);
-    const snapshot = await readSafeInputFile(resolved);
+    const snapshot = await readSafeInputFile(resolved, cwd);
     const parsed = parseJsonObject(snapshot.path, snapshot.bytes);
     if (!isRecord(parsed['mcpServers'])) {
       throw new ImportError(`expected a top-level "mcpServers" object in ${escapeControl(snapshot.path)}`);
@@ -65,7 +65,7 @@ export async function importCursor(options: ImportOptions): Promise<ImportResult
 
   let editableTarget: EditableJsonTarget | undefined;
 
-  const projectSnap = await readOptionalInputFile(projectPath);
+  const projectSnap = await readOptionalInputFile(projectPath, cwd);
   if (projectSnap !== undefined) {
     readPaths.push(projectSnap.path);
     const parsed = parseJsonObject(projectSnap.path, projectSnap.bytes);
