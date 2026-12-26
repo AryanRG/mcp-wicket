@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- A recorded offline PostgreSQL policy demo and diagrams showing when a call stops and how schema lookup affects token cost.
+
 - Example policies and offline test suites for read-only PostgreSQL analytics, GitHub access scoped to one organization, and filesystem access scoped to one workspace.
 
 - **Policy engine and configuration (`wicket.yaml`):** strict YAML loader with line/column diagnostics, `${VAR}` and `${VAR:-default}` expansion, generated JSON Schema (`schema/wicket.schema.json`), order-independent rule precedence (`deny` > unsatisfied `require` > `confirm` > `allow` > `defaults.action`), scalar/glob/RE2 regex/range/max_length/exists operators, array wildcards (`[*]`) with `optional` and `allow_empty`, and NFKC case folding.
