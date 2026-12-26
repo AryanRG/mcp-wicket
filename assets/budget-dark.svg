@@ -1,63 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 374" width="1200" height="374" role="img" aria-label="mcp-wicket o200k_base context token budget comparison on 150-tool fixture">
-  <rect x="0.5" y="0.5" width="1199" height="373" rx="16" fill="#0B0F14" stroke="#243040"/>
-
-  <text x="48" y="40" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#14B8A6">CONTEXT TOKEN BUDGET (150-TOOL FIXTURE, o200k_base)</text>
-  <text x="48" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#F1F5F9">94.8% smaller session start vs. eager schema loading</text>
-
-  <g transform="translate(880, 46)">
-    <rect x="0" y="0" width="14" height="10" rx="3" fill="#14B8A6"/>
-    <text x="20" y="9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#F1F5F9">At start</text>
-    <rect x="104" y="0" width="14" height="10" rx="3" fill="#14B8A6" opacity="0.48"/>
-    <text x="124" y="9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#94A3B8">After 3 lookups</text>
-  </g>
-
-  <g transform="translate(970, 104)">
-    <rect x="0" y="0" width="182" height="206" rx="10" fill="#141B24" stroke="#115E59"/>
-    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#14B8A6">SEARCH SURFACE</text>
-    <text x="18" y="65" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" font-weight="800" fill="#14B8A6">-94.8%</text>
-    <text x="18" y="85" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">tokens at start vs eager</text>
-    <line x1="18" y1="104" x2="164" y2="104" stroke="#1B2430" stroke-width="1"/>
-    <text x="18" y="135" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="800" fill="#F1F5F9">439</text>
-    <text x="76" y="135" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#64748B">tokens</text>
-    <text x="18" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#94A3B8">4 constant meta-tools</text>
-    <text x="18" y="180" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">Use direct if client</text>
-    <text x="18" y="195" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">defers natively</text>
-  </g>
-
-  <line x1="300" y1="100" x2="300" y2="310" stroke="#1B2430" stroke-width="1"/><text x="300" y="328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">0</text><line x1="461" y1="100" x2="461" y2="310" stroke="#1B2430" stroke-width="1"/><text x="461" y="328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">2,500</text><line x1="621" y1="100" x2="621" y2="310" stroke="#1B2430" stroke-width="1"/><text x="621" y="328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">5,000</text><line x1="782" y1="100" x2="782" y2="310" stroke="#1B2430" stroke-width="1"/><text x="782" y="328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">7,500</text>
-  
-        <g>
-          <text x="48" y="125" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F1F5F9">All schemas up front (eager)</text>
-          
-          <rect x="300" y="110" width="547" height="14" rx="4" fill="#64748B"/>
-          <text x="857" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#F1F5F9">8,513</text>
-          <rect x="300" y="129" width="547" height="14" rx="4" fill="#94A3B8" opacity="0.48"/>
-          <text x="857" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">8,513</text>
-        </g>
-        <g>
-          <text x="48" y="177" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F1F5F9">mcp-wicket, direct surface</text>
-          <text x="48" y="194" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748B">for native-deferral clients</text>
-          <rect x="300" y="162" width="574" height="14" rx="4" fill="#60A5FA"/>
-          <text x="884" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#F1F5F9">8,934</text>
-          <rect x="300" y="181" width="574" height="14" rx="4" fill="#60A5FA" opacity="0.48"/>
-          <text x="884" y="192" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">8,934</text>
-        </g>
-        <g>
-          <text x="48" y="229" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F1F5F9">Client-native deferral (est.)</text>
-          
-          <rect x="300" y="214" width="50" height="14" rx="4" fill="#F59E0B"/>
-          <text x="360" y="225" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#F1F5F9">784</text>
-          <rect x="300" y="233" width="61" height="14" rx="4" fill="#F59E0B" opacity="0.48"/>
-          <text x="371" y="244" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">947</text>
-        </g>
-        <g>
-          <text x="48" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#14B8A6">mcp-wicket, search surface</text>
-          <text x="48" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#14B8A6">-94.8% start / -81.2% @ 3 calls</text>
-          <rect x="300" y="266" width="28" height="14" rx="4" fill="#14B8A6"/>
-          <text x="338" y="277" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#F1F5F9">439</text>
-          <rect x="300" y="285" width="103" height="14" rx="4" fill="#14B8A6" opacity="0.48"/>
-          <text x="413" y="296" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#94A3B8">1,599</text>
-        </g>
-
-  <text x="48" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#64748B">Reproduce: node dist/bin.js budget --config test/fixtures/budget-large-catalog.yaml --calls 3</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 362" role="img" aria-labelledby="title desc">
+  <title id="title">Context cost in tokens</title>
+  <desc id="desc">Search starts at 439 tokens versus an estimated 784 with native deferral. After three lookups the costs are 1,599 versus 947.</desc>
+  <rect x="0" y="0" width="560" height="362" fill="#101A15"/>
+  <text x="24" y="43" text-anchor="start" font-family="Georgia, serif" font-size="28" font-weight="700" fill="#86D9A9">Context cost in tokens</text>
+  <path d="M24 60H536" stroke="#86D9A9" stroke-width="2" fill="none"/>
+  <path d="M24 65H536" stroke="#86D9A9" stroke-width="1" fill="none"/>
+  <text x="25" y="100" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#F6F2E8">At start</text>
+  <text x="534" y="100" text-anchor="end" font-family="Arial, sans-serif" font-size="20" font-weight="700" fill="#F6F2E8">After 3 lookups</text>
+  <path d="M158 229L388 129" stroke="#86D9A9" stroke-width="4" fill="none"/>
+  <path d="M158 199L388 185" stroke="#F6F2E8" stroke-width="3" fill="none" stroke-dasharray="6 5"/>
+  <circle cx="158" cy="229" r="6" fill="#86D9A9"/>
+  <circle cx="388" cy="129" r="6" fill="#86D9A9"/>
+  <rect x="153" y="194" width="10" height="10" fill="#F6F2E8"/>
+  <rect x="383" y="180" width="10" height="10" fill="#F6F2E8"/>
+  <text x="140" y="206" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#F6F2E8">784</text>
+  <text x="140" y="180" text-anchor="end" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#F6F2E8">Native*</text>
+  <text x="140" y="236" text-anchor="end" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#86D9A9">439</text>
+  <text x="140" y="260" text-anchor="end" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#86D9A9">Search</text>
+  <text x="406" y="136" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#86D9A9">1,599</text>
+  <text x="406" y="160" text-anchor="start" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#86D9A9">Search</text>
+  <text x="406" y="192" text-anchor="start" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22" font-weight="700" fill="#F6F2E8">947</text>
+  <text x="406" y="216" text-anchor="start" font-family="Arial, sans-serif" font-size="18" font-weight="400" fill="#F6F2E8">Native*</text>
+  <path d="M24 279H536" stroke="#789182" stroke-width="1" fill="none"/>
+  <text x="24" y="310" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#F6F2E8">* Estimated client-native deferral.</text>
+  <text x="24" y="338" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#F6F2E8">150 tools, o200k_base. Only endpoints measured.</text>
 </svg>

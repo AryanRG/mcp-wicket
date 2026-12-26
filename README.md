@@ -1,29 +1,18 @@
-<div align="center">
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.svg"><img src="assets/mark-light.svg" width="28" height="28" alt=""></picture> mcp-wicket
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/hero-light.svg">
-  <img alt="mcp-wicket: Unit-tested argument-level permissions and context-budget proxy for MCP tools" src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/hero-light.svg" width="100%">
-</picture>
+Check MCP tool arguments against a YAML policy before the call reaches the server. Test the policy offline without credentials or model calls.
 
-<br>
+![PostgreSQL policy test. Estimating a SELECT is allowed. Running it with analysis requires confirmation. An UPDATE is denied.](assets/demo.gif)
 
-[![CI](https://github.com/AryanRG/mcp-wicket/actions/workflows/ci.yml/badge.svg)](https://github.com/AryanRG/mcp-wicket/actions/workflows/ci.yml)
-[![Node >=22.12](https://img.shields.io/badge/Node-%3E%3D22.12-14B8A6?style=flat-square&logo=nodedotjs)](https://nodejs.org/)
-[![MCP 2026-07-28 & Legacy](https://img.shields.io/badge/MCP-2026--07--28%20%26%20Legacy-0F172A?style=flat-square)](docs/clients.md)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2563EB?style=flat-square)](LICENSE)
-[![No model calls](https://img.shields.io/badge/model%20calls-none-64748B?style=flat-square)](#limitations)
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AryanRG/mcp-wicket/blob/main/examples/colab-demo.ipynb)
+The [PostgreSQL policy](examples/postgres-readonly) allows a query estimate. Set `analyze: true` and PostgreSQL would run the query, so the policy asks for confirmation. Writes are denied either way.
 
-**[Quickstart](#quickstart) · [Call Pipeline](#fail-closed-call-pipeline) · [Token Budget](#token-budget-measurement) · [CLI Reference](#commands) · [Offline Example](#try-the-example-offline) · [Limitations](#limitations) · [Docs](#documentation)**
+[Recording source](assets/demo.tape) · [How `plan` runs `mcp-wicket test`](assets/demo.sh)
 
-</div>
+[Quickstart](#quickstart) · [Call pipeline](#fail-closed-call-pipeline) · [Token budget](#token-budget-measurement) · [Commands](#commands) · [Offline example](#try-the-example-offline) · [Docs](#documentation)
 
----
+[![CI](https://github.com/AryanRG/mcp-wicket/actions/workflows/ci.yml/badge.svg)](https://github.com/AryanRG/mcp-wicket/actions/workflows/ci.yml) [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AryanRG/mcp-wicket/blob/main/examples/colab-demo.ipynb)
 
-Your agent can read the production database. Can it run `DELETE`? It can open pull requests. In which repositories?
-
-**`mcp-wicket`** is a local MCP proxy that checks tool-call arguments against a YAML policy. Review and version the policy alongside your code. You can test it offline in CI without upstream servers, API keys, or model calls.
+`mcp-wicket` controls only calls that pass through the proxy. An agent with shell access can go around it. See [limitations](#limitations).
 
 ```yaml
 - id: warehouse-read-only
@@ -66,22 +55,24 @@ node dist/bin.js lock
 node dist/bin.js budget
 ```
 
-`mcp-wicket` needs no account, sends no telemetry, and makes no model calls. It controls only the MCP calls that pass through it. An agent with a shell can bypass the proxy. See [limitations](#limitations).
+`mcp-wicket` needs no account, sends no telemetry, and makes no model calls.
 
 ## Fail-closed call pipeline
 
+A refusal stops the tool call locally. The proxy may still contact a server to verify its tool definitions. See the [full sequence](docs/design.md#63-call-pipeline).
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/pipeline-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/pipeline-light.svg">
-  <img alt="mcp-wicket fail-closed 13-step call pipeline" src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/pipeline-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/pipeline-light.svg">
+  <img alt="A failed definition, schema, policy, approval or receipt check stops the call. The proxy rechecks the live definition before forwarding and redacts results." src="assets/pipeline-light.svg" width="100%">
 </picture>
 
 ## Token budget measurement
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/budget-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/budget-light.svg">
-  <img alt="mcp-wicket o200k_base context token budget comparison on 150-tool fixture" src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/main/assets/budget-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/budget-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/budget-light.svg">
+  <img alt="Search starts at 439 tokens versus an estimated 784 with native deferral. After three lookups, search uses 1,599 versus 947." src="assets/budget-light.svg" width="100%">
 </picture>
 
 Measured on the committed 150-tool fixture ([`test/fixtures/servers/large-catalog.ts`](test/fixtures/servers/large-catalog.ts)) using the `o200k_base` tokenizer (other models tokenize differently):
@@ -89,8 +80,8 @@ Measured on the committed 150-tool fixture ([`test/fixtures/servers/large-catalo
 | How tools load                 | At start (`o200k_base`) | After 3 tool lookups (`o200k_base`) | vs. Eager (start / 3 calls) |
 | ------------------------------ | ----------------------- | ----------------------------------- | --------------------------- |
 | All schemas up front (eager)   | 8,513                   | 8,513                               | baseline                    |
-| Client-native deferral (est.)  | 784                     | 947                                 | `-90.8%` / `-88.9%`         |
-| `mcp-wicket`, `search` surface | **439**                 | **1,599**                           | **`-94.8%`** / **`-81.2%`** |
+| Client-native deferral (est.)  | 784                     | **947**                             | `-90.8%` / `-88.9%`         |
+| `mcp-wicket`, `search` surface | **439**                 | 1,599                               | **`-94.8%`** / **`-81.2%`** |
 | `mcp-wicket`, `direct` surface | 8,934                   | 8,934                               | `+4.9%` / `+4.9%`           |
 
 - Compared with eager loading, `surface: { mode: search }` saves 8,074 tokens (94.8%) at session start and 6,914 tokens (81.2%) after 3 lookups.

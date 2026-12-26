@@ -1,59 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" width="1200" height="330" role="img" aria-label="mcp-wicket fail-closed 13-step call pipeline">
-  <rect x="0.5" y="0.5" width="1199" height="329" rx="16" fill="#FAFBFD" stroke="#DCE3EC"/>
-
-  <text x="48" y="42" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#0D9488">FAIL-CLOSED CALL PIPELINE</text>
-  <text x="48" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">Wicket checks the tool definition, arguments, and policy before forwarding an upstream tool call</text>
-
-  
-        <g>
-          <rect x="48" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1.4"/>
-          <rect x="48" y="92" width="196" height="4" rx="2" fill="#475569"/>
-          <text x="64" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#475569">01  SURFACE</text>
-          <text x="64" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">direct / search</text>
-          <line x1="64" y1="164" x2="228" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="64" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Namespaced tools or</text><text x="64" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">4 compact meta-tools</text><text x="64" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">stdio or 127.0.0.1</text>
-        </g>
-            <line x1="249" y1="176" x2="265" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="269,176 262,171.5 262,180.5" fill="#64748B"/>
-        <g>
-          <rect x="275" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#FDA4AF" stroke-width="1.4"/>
-          <rect x="275" y="92" width="196" height="4" rx="2" fill="#BE123C"/>
-          <text x="291" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#BE123C">02  PIN &amp; SCHEMA</text>
-          <text x="291" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">RFC 8785 + Ajv</text>
-          <line x1="291" y1="164" x2="455" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="291" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Tool hash changes</text><text x="291" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">quarantined by default</text><text x="291" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Draft 2020-12 caps</text>
-        </g>
-            <line x1="476" y1="176" x2="492" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="496,176 489,171.5 489,180.5" fill="#64748B"/>
-        <g>
-          <rect x="502" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.4"/>
-          <rect x="502" y="92" width="196" height="4" rx="2" fill="#0D9488"/>
-          <text x="518" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#0D9488">03  POLICY ENGINE</text>
-          <text x="518" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">SQL, fs_path, url</text>
-          <line x1="518" y1="164" x2="682" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="518" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">libpg-query + RE2JS</text><text x="518" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">deny &gt; failed require</text><text x="518" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">&gt; confirm &gt; allow</text>
-        </g>
-            <line x1="703" y1="176" x2="719" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="723,176 716,171.5 716,180.5" fill="#64748B"/>
-        <g>
-          <rect x="729" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#F59E0B" stroke-width="1.4"/>
-          <rect x="729" y="92" width="196" height="4" rx="2" fill="#B45309"/>
-          <text x="745" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#B45309">04  CONFIRMATION</text>
-          <text x="745" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">Elicitation Gate</text>
-          <line x1="745" y1="164" x2="909" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="745" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">One-time nonce</text><text x="745" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10" fill="#475569">allow_once / allow_session</text><text x="745" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">--headless = deny</text>
-        </g>
-            <line x1="930" y1="176" x2="946" y2="176" stroke="#64748B" stroke-width="1.8"/>
-            <polygon points="950,176 943,171.5 943,180.5" fill="#64748B"/>
-        <g>
-          <rect x="956" y="92" width="196" height="168" rx="12" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.4"/>
-          <rect x="956" y="92" width="196" height="4" rx="2" fill="#2563EB"/>
-          <text x="972" y="120" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#2563EB">05  AUDIT &amp; SCRUB</text>
-          <text x="972" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#0F172A">Redacted JSONL</text>
-          <line x1="972" y1="164" x2="1136" y2="164" stroke="#E8EEF5" stroke-width="1"/>
-          <text x="972" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Decision receipt first</text><text x="972" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Calls upstream MCP</text><text x="972" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#475569">Scrubs tool results</text>
-        </g>
-
-  <rect x="48" y="282" width="1104" height="30" rx="8" fill="#CCFBF1" stroke="#5EEAD4"/>
-  <text x="600" y="301" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#0D9488">A refusal before forwarding means zero upstream tool executions. This includes receipt failures with audit.on_failure: deny.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 436" role="img" aria-labelledby="title desc">
+  <title id="title">Before a tool runs</title>
+  <desc id="desc">A pin or schema mismatch, policy denial, refused approval or failed decision receipt stops the call locally. Only a verified request reaches the upstream tool.</desc>
+  <rect x="0" y="0" width="560" height="436" fill="#F6F2E8"/>
+  <text x="24" y="43" text-anchor="start" font-family="Georgia, serif" font-size="28" font-weight="700" fill="#145639">Before a tool runs</text>
+  <path d="M24 60H536" stroke="#145639" stroke-width="2" fill="none"/>
+  <path d="M24 65H536" stroke="#145639" stroke-width="1" fill="none"/>
+  <path d="M35 97V301" stroke="#145639" stroke-width="2" fill="none"/>
+  <path d="M28 294l7 8 7-8" stroke="#145639" stroke-width="2" fill="none"/>
+  <circle cx="35" cy="95" r="6" fill="#145639"/>
+  <text x="54" y="102" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Tool pin and schema</text>
+  <path d="M262 95H305m-7-6 7 6-7 6" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <text x="320" y="102" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#992A1E">Mismatch</text>
+  <path d="M463 95H482" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <circle cx="35" cy="146" r="6" fill="#145639"/>
+  <text x="54" y="153" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Secrets and policy</text>
+  <path d="M262 146H305m-7-6 7 6-7 6" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <text x="320" y="153" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#992A1E">Denied</text>
+  <path d="M463 146H482" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <circle cx="35" cy="197" r="6" fill="#145639"/>
+  <text x="54" y="204" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Approval if needed</text>
+  <path d="M262 197H305m-7-6 7 6-7 6" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <text x="320" y="204" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#992A1E">Refused</text>
+  <path d="M463 197H482" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <circle cx="35" cy="248" r="6" fill="#145639"/>
+  <text x="54" y="255" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Decision receipt</text>
+  <path d="M262 248H305m-7-6 7 6-7 6" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <text x="320" y="255" text-anchor="start" font-family="Arial, sans-serif" font-size="19" font-weight="400" fill="#992A1E">Write failed</text>
+  <path d="M463 248H482" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <path d="M482 95V270m-7-7 7 7 7-7" stroke="#992A1E" stroke-width="2" fill="none"/>
+  <text x="530" y="297" text-anchor="end" font-family="Georgia, serif" font-size="23" font-weight="700" fill="#992A1E">Stop</text>
+  <text x="530" y="324" text-anchor="end" font-family="Arial, sans-serif" font-size="19" font-weight="700" fill="#992A1E">0 tool calls</text>
+  <text x="54" y="299" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Recheck the live pin</text>
+  <text x="54" y="326" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">and forward if valid.</text>
+  <path d="M24 348H536" stroke="#145639" stroke-width="2" fill="none"/>
+  <text x="24" y="381" text-anchor="start" font-family="Georgia, serif" font-size="24" font-weight="700" fill="#145639">Upstream tool call</text>
+  <text x="24" y="412" text-anchor="start" font-family="Arial, sans-serif" font-size="20" font-weight="400" fill="#162C22">Redact the result and record the outcome.</text>
 </svg>
