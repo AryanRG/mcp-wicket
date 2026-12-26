@@ -1,8 +1,8 @@
-# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mark-dark.svg"><img src="assets/mark-light.svg" width="28" height="28" alt=""></picture> mcp-wicket
+# <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/mark-dark.svg"><img src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/mark-light.svg" width="28" height="28" alt=""></picture> mcp-wicket
 
 Check MCP tool arguments against a YAML policy before the call reaches the server. Test the policy offline without credentials or model calls.
 
-![PostgreSQL policy test. Estimating a SELECT is allowed. Running it with analysis requires confirmation. An UPDATE is denied.](assets/demo.gif)
+![PostgreSQL policy test. Estimating a SELECT is allowed. Running it with analysis requires confirmation. An UPDATE is denied.](https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/demo.gif)
 
 The [PostgreSQL policy](examples/postgres-readonly) allows a query estimate. Set `analyze: true` and PostgreSQL would run the query, so the policy asks for confirmation. Writes are denied either way.
 
@@ -62,17 +62,17 @@ node dist/bin.js budget
 A refusal stops the tool call locally. The proxy may still contact a server to verify its tool definitions. See the [full sequence](docs/design.md#63-call-pipeline).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/pipeline-light.svg">
-  <img alt="A failed definition, schema, policy, approval or receipt check stops the call. The proxy rechecks the live definition before forwarding and redacts results." src="assets/pipeline-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/pipeline-light.svg">
+  <img alt="A failed definition, schema, policy, approval or receipt check stops the call. The proxy rechecks the live definition before forwarding and redacts results." src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/pipeline-light.svg" width="100%">
 </picture>
 
 ## Token budget measurement
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/budget-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/budget-light.svg">
-  <img alt="Search starts at 439 tokens versus an estimated 784 with native deferral. After three lookups, search uses 1,599 versus 947." src="assets/budget-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/budget-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/budget-light.svg">
+  <img alt="Search starts at 439 tokens versus an estimated 784 with native deferral. After three lookups, search uses 1,599 versus 947." src="https://raw.githubusercontent.com/AryanRG/mcp-wicket/cf55257228189be5de29e124b25e37b39ea96b5a/assets/budget-light.svg" width="100%">
 </picture>
 
 Measured on the committed 150-tool fixture ([`test/fixtures/servers/large-catalog.ts`](test/fixtures/servers/large-catalog.ts)) using the `o200k_base` tokenizer (other models tokenize differently):
