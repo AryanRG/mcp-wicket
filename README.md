@@ -32,7 +32,9 @@ The [PostgreSQL policy](examples/postgres-readonly) allows a query estimate. Set
 
 ## Quickstart
 
-Until the first npm release, build from source on Linux or macOS. Use Node.js `^22.18.0 || ^24.11.0 || >=26.0.0` for the build and test fixtures. The packaged CLI requires Node.js `>=22.12`.
+The packaged CLI requires Node.js `>=22.12`. See [client setup and verification](docs/clients.md) for installation and approval behavior.
+
+To build from source on Linux or macOS, use Node.js `^22.18.0 || ^24.11.0 || >=26.0.0` for the build and test fixtures.
 
 ```bash
 git clone https://github.com/AryanRG/mcp-wicket.git

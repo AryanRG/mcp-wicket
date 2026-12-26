@@ -184,13 +184,16 @@ In `--headless` mode, every call that requires confirmation (matching a `confirm
 
 ## Manual client verification status
 
-Before tagging and publishing `v0.1.0` to npm, the release checklist in `docs/design.md` section 8.6 requires manual end-to-end checks in at least three real MCP clients (including one live approval dialog and one `--headless` denial).
+We tested the packed 0.1.0 CLI on Linux x86_64 with Node.js 24.24.0 on 26 December 2026. Each client connected over stdio in direct mode. The [test server](../test/fixtures/servers/basic-stdio.ts) recorded calls so we could check whether a request actually reached it.
 
-| Client                                                         | Transport & era covered in automated tests                                                        | Real client manual check (v0.1.0 pre-release gate)      | Client version tested | Form elicitation dialog         | `--headless` denial |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | --------------------- | ------------------------------- | ------------------- |
-| Official MCP SDK client (`@modelcontextprotocol/client` 2.6.0) | Verified in CI (stdio + HTTP, `2026-07-28` modern and `2025-11-25` legacy, `search` and `direct`) | Automated in `test/e2e/` and `scripts/test-package.mjs` | SDK 2.6.0             | Verified (modern + legacy shim) | Verified            |
-| Claude Code                                                    | Protocol compatibility covered by SDK tests                                                       | Pending pre-release manual check by maintainer          | TBD before `v0.1.0`   | TBD before `v0.1.0`             | TBD before `v0.1.0` |
-| Cursor                                                         | Protocol compatibility covered by SDK tests                                                       | Pending pre-release manual check by maintainer          | TBD before `v0.1.0`   | TBD before `v0.1.0`             | TBD before `v0.1.0` |
-| Codex CLI                                                      | Protocol compatibility covered by SDK tests                                                       | Pending pre-release manual check by maintainer          | TBD before `v0.1.0`   | TBD before `v0.1.0`             | TBD before `v0.1.0` |
+| Client               | Approval for `demo.echo`                                                                         | With `mcp-wicket serve --headless` |
+| -------------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------- |
+| Claude Code 2.1.355  | Selected `allow_once` in the terminal form. One call reached the server.                         | `CONFIRM_UNAVAILABLE`, zero calls  |
+| Codex CLI 0.179.0    | Accepted the app-server form with `allow_once`. One call reached the server.                     | `CONFIRM_UNAVAILABLE`, zero calls  |
+| MCP Inspector 2.21.0 | Selected `allow_once` in the terminal UI using the legacy protocol. One call reached the server. | `CONFIRM_UNAVAILABLE`, zero calls  |
 
-Update this table with exact client versions and observed elicitation support before publishing `v0.1.0`.
+Claude Code used a local model endpoint that requested the fixture tool. Codex used `mcpServer/tool/call` and an interactive response to `mcpServer/elicitation/request` with approvals set to `on-request`. These checks exercise the real clients without sending test data to a hosted model.
+
+Cursor CLI `2026.12.23-045d656` listed `demo__add`, `demo__echo` and `wicket_status` with `mcp list-tools wicket`. This was a discovery check only. We did not verify Cursor desktop or Cursor approval prompts.
+
+The separate [automated tests](../test/e2e/serve-and-lock.test.ts) use the official MCP SDK. They also cover HTTP and both protocol eras.
