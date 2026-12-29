@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- A quickstart that runs the PostgreSQL policy tests with the published CLI and no source checkout.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
