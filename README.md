@@ -32,7 +32,27 @@ The [PostgreSQL policy](examples/postgres-readonly) allows a query estimate. Set
 
 ## Quickstart
 
-The packaged CLI requires Node.js `>=22.12`. See [client setup and verification](docs/clients.md) for installation and approval behavior.
+Try the PostgreSQL policy from the demo with Node.js 22.12+, npm and curl on Linux or macOS. The downloads need internet access. The tests run offline without a database, credentials or a model.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  policy=https://raw.githubusercontent.com/AryanRG/mcp-wicket/42d7aab10dacff518496edbe902edd7f636cf4c0/examples/postgres-readonly
+  curl -fsSL "$policy/wicket.yaml" -o wicket.yaml
+  curl -fsSL "$policy/wicket.test.yaml" -o wicket.test.yaml
+  npm_config_ignore_scripts=true npx --yes mcp-wicket@0.1.0 test \
+    --config wicket.yaml --suite wicket.test.yaml --require-coverage
+)
+```
+
+Expect 12 passing cases covering all four rules. The suite checks that a read is allowed, the planner's `analyze: true` option needs approval and a write is denied. Schema checks are skipped because the example does not connect to a live server.
+
+To connect your own tools, see [client setup and verification](docs/clients.md).
+
+### Build from source
 
 To build from source on Linux or macOS, use Node.js `^22.18.0 || ^24.11.0 || >=26.0.0` for the build and test fixtures.
 
@@ -101,7 +121,7 @@ Eager cost counts compact JSON of `name`, `description`, and `inputSchema` only;
 
 ## Commands
 
-For a [source build](#quickstart), use `node dist/bin.js` wherever the table shows `mcp-wicket`.
+For a [source build](#build-from-source), use `node dist/bin.js` wherever the table shows `mcp-wicket`.
 
 | Command             | Purpose                                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
